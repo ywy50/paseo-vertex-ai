@@ -1,6 +1,6 @@
 {
   "name": "paseo-vertex-ai",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Run Claude, Gemini and partner models from your Google Cloud project's Model Garden on Gemini Platform (Vertex AI), through Claude Code and OpenCode providers in Paseo.",
@@ -39,6 +39,6 @@
     "react-native-web": "^0.21.2",
     "tsx": "^4.23.15",
     "typescript": "^5.9.3",
-    "zod": "^4.4.3"
+    "zod": "4.4.3"
   }
 }

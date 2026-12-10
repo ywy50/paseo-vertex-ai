@@ -4,6 +4,13 @@
 import { REGION, type TargetKey, type VertexSettings } from "./settings";
 
 export const PROVIDER_ID = /^[a-z][a-z0-9-]*$/;
+/** Paseo's own provider IDs. A plugin provider with one of these would override the built-in. */
+export const BUILT_IN_PROVIDER_IDS = ["claude", "codex", "copilot", "opencode", "pi", "omp", "acp", "antigravity", "muse"];
+
+/** A provider ID this plugin may write: valid, and not one of Paseo's built-in providers. */
+export function usableProviderId(id: string): boolean {
+  return PROVIDER_ID.test(id) && !BUILT_IN_PROVIDER_IDS.includes(id);
+}
 export const TARGET_KEYS: TargetKey[] = ["claude", "opencode"];
 
 export interface TargetDraft {
@@ -17,7 +24,19 @@ export interface Draft {
   region: string;
   modelLabel: string;
   targets: Record<TargetKey, TargetDraft>;
+  /**
+   * The fields edited here since the last save that took them, as "project", "region",
+   * "modelLabel" or "<target>.<field>". Only these overlay the saved settings, so a field changed
+   * on another device and not touched here is never written back with its old text.
+   */
+  touched: string[];
 }
+
+/**
+ * A Google Cloud project ID: 6 to 30 lowercase letters, digits and dashes, starting with a letter
+ * and not ending with a dash, optionally after an older domain prefix such as "example.com:".
+ */
+export const PROJECT_ID = /^(?:[a-z][a-z0-9.-]*[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 
 export function draftOf(v: VertexSettings): Draft {
   const targets = {} as Record<TargetKey, TargetDraft>;
@@ -25,7 +44,30 @@ export function draftOf(v: VertexSettings): Draft {
     const t = v.targets[key];
     targets[key] = { providerId: t.providerId, label: t.label, command: t.command };
   }
-  return { project: v.project, region: v.region, modelLabel: v.modelLabel, targets };
+  return { project: v.project, region: v.region, modelLabel: v.modelLabel, targets, touched: [] };
+}
+
+/** The draft with every untouched field taken from the saved settings. */
+export function refreshDraft(current: Draft, values: VertexSettings): Draft {
+  const fresh = draftOf(values);
+  const pick = <T,>(field: string, mine: T, theirs: T) => (current.touched.includes(field) ? mine : theirs);
+  const targets = {} as Record<TargetKey, TargetDraft>;
+  for (const key of TARGET_KEYS) {
+    const mine = current.targets[key];
+    const theirs = fresh.targets[key];
+    targets[key] = {
+      providerId: pick(`${key}.providerId`, mine.providerId, theirs.providerId),
+      label: pick(`${key}.label`, mine.label, theirs.label),
+      command: pick(`${key}.command`, mine.command, theirs.command),
+    };
+  }
+  return {
+    project: pick("project", current.project, fresh.project),
+    region: pick("region", current.region, fresh.region),
+    modelLabel: pick("modelLabel", current.modelLabel, fresh.modelLabel),
+    targets,
+    touched: current.touched,
+  };
 }
 
 /** Lowercase and trimmed, as Vertex locations are written. */
@@ -43,11 +85,12 @@ export function normalizeRegion(text: string): string {
  * saved ID, because a shared ID would make one harness overwrite or remove the other's provider.
  */
 export function fromDraft(values: VertexSettings, d: Draft): VertexSettings {
-  const keep = (text: string, saved: string) => text.trim() || saved;
+  const touched = (field: string) => d.touched.includes(field);
+  const keep = (field: string, text: string, saved: string) => (touched(field) ? text.trim() || saved : saved);
   const wanted = Object.fromEntries(
     TARGET_KEYS.map((key) => {
       const typed = d.targets[key].providerId.trim();
-      return [key, PROVIDER_ID.test(typed) ? typed : values.targets[key].providerId];
+      return [key, touched(`${key}.providerId`) && usableProviderId(typed) ? typed : values.targets[key].providerId];
     }),
   ) as Record<TargetKey, string>;
   const unique = new Set(Object.values(wanted)).size === TARGET_KEYS.length;
@@ -58,18 +101,40 @@ export function fromDraft(values: VertexSettings, d: Draft): VertexSettings {
     targets[key] = {
       ...saved,
       providerId: unique ? wanted[key] : saved.providerId,
-      label: keep(t.label, saved.label),
-      command: keep(t.command, saved.command),
+      label: keep(`${key}.label`, t.label, saved.label),
+      command: keep(`${key}.command`, t.command, saved.command),
     };
   }
   const region = normalizeRegion(d.region);
+  const project = d.project.trim();
   return {
     ...values,
-    project: keep(d.project, values.project),
-    region: REGION.test(region) ? region : values.region,
-    modelLabel: d.modelLabel.includes("{id}") ? d.modelLabel.trim() : values.modelLabel,
+    project: touched("project") && PROJECT_ID.test(project) ? project : values.project,
+    region: touched("region") && REGION.test(region) ? region : values.region,
+    modelLabel: touched("modelLabel") && d.modelLabel.includes("{id}") ? d.modelLabel.trim() : values.modelLabel,
     targets,
   };
+}
+
+/**
+ * The touched fields whose text is not yet what `values` holds: rejected entries (a half-typed
+ * project ID, an emptied label, a clashing provider ID) and anything typed after the save was
+ * built. They stay touched, so a re-sync does not replace text the user is still working on.
+ */
+export function stillTouched(d: Draft, values: VertexSettings): string[] {
+  const now = (field: string): string => {
+    if (field === "project") return d.project.trim();
+    if (field === "region") return normalizeRegion(d.region);
+    if (field === "modelLabel") return d.modelLabel.trim();
+    const [key, name] = field.split(".") as [TargetKey, keyof TargetDraft];
+    return d.targets[key]?.[name]?.trim() ?? "";
+  };
+  const saved = (field: string): string => {
+    if (field === "project" || field === "region" || field === "modelLabel") return values[field];
+    const [key, name] = field.split(".") as [TargetKey, keyof TargetDraft];
+    return values.targets[key]?.[name] ?? "";
+  };
+  return d.touched.filter((field) => now(field) !== saved(field));
 }
 
 /** Provider IDs that two harnesses would share if the draft were saved as typed. */

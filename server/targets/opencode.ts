@@ -35,20 +35,35 @@ export function openCodeConfig(s: VertexSettings, models: string[]): Record<stri
     provider[key] ??= { options: { project: s.project, location: s.region }, models: {} };
     provider[key].models[openCodeModel(id)] = { name: modelLabel(s, id) };
   }
-  return { provider };
+  // OpenCode's background model (titles, summaries) is pinned to a selected Vertex model, so it
+  // never falls back to a small model the project cannot call, and a small_model in the user's
+  // own config cannot send those calls outside Vertex. Verified 2026-12-10 with OpenCode 1.19.5:
+  // the title agent ran on the configured model through google-vertex-anthropic.
+  const small = smallModelOf(models);
+  return { provider, ...(small ? { small_model: paseoModelId(small) } : {}) };
+}
+
+/** The cheapest-looking selected model: Haiku, then Flash-Lite, then Flash, then Sonnet, else the first. */
+export function smallModelOf(models: string[]): string | undefined {
+  for (const pattern of [/^claude-haiku-/, /flash-lite/, /flash/, /^claude-sonnet-/]) {
+    const hit = models.find((id) => pattern.test(id));
+    if (hit) return hit;
+  }
+  return models[0];
 }
 
 export const openCodeTarget: Target = {
   id: "opencode",
   name: "OpenCode",
+  // The entry sets no options of its own, so Paseo still applies the base opencode provider's.
+  base: "opencode",
   supports: (id) => publisherOf(id) !== null,
+  // Only the inline config: it carries the project and location, and any variable here also
+  // reaches the agent's shell, where GOOGLE_CLOUD_PROJECT and the like would redirect the user's
+  // own gcloud and SDK calls. One extra variable is enough for Paseo to start the dedicated
+  // OpenCode server (every key outside PASEO_AGENT_ID, PASEO_AGENT_CWD and PASEO_WORKSPACE_ID).
   launchEnv(s, models) {
-    return {
-      OPENCODE_CONFIG_CONTENT: JSON.stringify(openCodeConfig(s, models)),
-      GOOGLE_VERTEX_PROJECT: s.project,
-      GOOGLE_VERTEX_LOCATION: s.region,
-      GOOGLE_CLOUD_PROJECT: s.project,
-    };
+    return { OPENCODE_CONFIG_CONTENT: JSON.stringify(openCodeConfig(s, models)) };
   },
   providerConfig(s, models) {
     const t = s.targets.opencode;

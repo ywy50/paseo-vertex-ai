@@ -157,9 +157,9 @@ function errorMessage(body: unknown): string {
 /**
  * A model that never answers counts as failed after this long, its retry included, instead of
  * stalling discovery. The whole discovery also has a deadline (DISCOVERY_DEADLINE_MS in
- * index.server.ts) below the client's 60 s RPC timeout.
+ * index.server.ts) below Paseo's 30 s limit for a plugin request.
  */
-const PROBE_TIMEOUT_MS = 25_000;
+const PROBE_TIMEOUT_MS = 12_000;
 
 async function call(
   method: string,
@@ -223,13 +223,18 @@ export async function listCatalog(project: string, region: string, publisher: st
  * come from the catalogs plus models.dev, the public catalog OpenCode uses, limited to
  * models that support tool calls, which an agent needs. Either source may fail on its own.
  */
-export async function listPartnerModels(project: string, region: string): Promise<{ ids: string[]; notes: string[] }> {
+export async function listPartnerModels(
+  project: string,
+  region: string,
+  deadline = Infinity,
+): Promise<{ ids: string[]; notes: string[] }> {
+  const budget = (ms: number) => Math.max(1, Math.min(ms, deadline - Date.now()));
   const ids = new Set<string>();
   const notes: string[] = [];
   // In parallel: each catalog is one or two quick requests, and they must not add up.
   const catalogs = await Promise.all(
     MAAS_PUBLISHERS.map((publisher) =>
-      listCatalog(project, region, publisher, 15_000).then(
+      listCatalog(project, region, publisher, budget(8_000)).then(
         (list) => list.map((id) => (publisher === "mistralai" ? id : `${publisher}/${id}`)),
         // An empty or unknown publisher is not worth reporting; models.dev covers the rest.
         () => [] as string[],
@@ -239,7 +244,7 @@ export async function listPartnerModels(project: string, region: string): Promis
   catalogs.flat().forEach((id) => ids.add(id));
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8_000);
+    const timer = setTimeout(() => controller.abort(), budget(6_000));
     const res = await fetch("https://models.dev/api.json", { signal: controller.signal }).finally(() => clearTimeout(timer));
     const catalog = (await res.json()) as Record<string, { models?: Record<string, { tool_call?: boolean }> }>;
     for (const [id, model] of Object.entries(catalog["google-vertex"]?.models ?? {})) {
@@ -325,7 +330,7 @@ export async function probeAll(
   region: string,
   models: string[],
   deadline = Infinity,
-  workers = 6,
+  workers = 8,
 ): Promise<DiscoveredModel[]> {
   const out: DiscoveredModel[] = new Array(models.length);
   let next = 0;

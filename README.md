@@ -10,16 +10,18 @@ Sign in to Google on the daemon machine. The harnesses' Vertex modes and the plu
 gcloud auth application-default login
 ```
 
-Install the plugin from this checkout:
+Plugins must be enabled on the daemon first: **Settings → Plugins → Enable plugins**.
+
+Install a released version from GitHub. Replace the tag with the release you want:
+
+```bash
+paseo plugin install github:ywy50/paseo-vertex-ai --ref v0.1.1
+```
+
+Or, to work on the plugin, install it from a checkout:
 
 ```bash
 paseo plugin install /absolute/path/to/paseo-vertex-ai
-```
-
-Or a released version from GitHub. Replace the tag with the release you want:
-
-```bash
-paseo plugin install github:ywy50/paseo-vertex-ai --ref v0.1.0
 ```
 
 Then, in Paseo:
@@ -29,8 +31,6 @@ Then, in Paseo:
 3. In **Discover models**, pick the families to look for (the chips; a group name switches the whole group), then choose **Discover**.
 4. Switch on the models to offer. They move up into **Offered models**, which lists what is live in Paseo.
 5. Pick **Claude (Vertex)** or **OpenCode (Vertex)** as the provider for a new agent, with a model such as `vertex-claude-sonnet-5-5` or `vertex-gemini-4-argon`.
-
-Plugins must be enabled on the daemon first: **Settings → Plugins → Enable plugins**.
 
 Everything below is detail.
 
@@ -83,18 +83,19 @@ The Claude Code provider looks like this:
   "extends": "claude",
   "label": "Claude (Vertex)",
   "description": "Managed by the vertex-ai Paseo plugin. Vertex AI, project my-project, region global.",
-  "command": ["claude", "--settings", "{\"env\":{\"CLAUDE_CODE_USE_VERTEX\":\"1\", ...}, \"modelOverrides\":{...}}"],
+  "command": ["claude"],
+  "options": { "extraArgs": { "settings": "{\"env\":{\"CLAUDE_CODE_USE_VERTEX\":\"1\", ...}, \"modelOverrides\":{...}}" } },
   "models": [{ "id": "claude-sonnet-5-5", "label": "vertex-claude-sonnet-5-5", "isDefault": true }]
 }
 ```
 
-`extends: "claude"` reuses Paseo's built-in Claude Code integration. Only the launch command and the model list differ.
+`extends: "claude"` reuses Paseo's built-in Claude Code integration. Only the settings layer and the model list differ.
 
-### Why a `--settings` layer instead of `env`
+### Why a settings layer instead of `env`
 
 Claude Code applies the `env` block of `~/.claude/settings.json` over its process environment. A Vertex switch set in the provider's `env` would lose to a user setup that points Claude Code at something else, such as a gateway.
 
-The `--settings` layer sits above the user's settings, so it wins. It holds:
+A settings layer sits above the user's settings, so it wins. It travels as the provider option `extraArgs.settings`, never as `--settings` in the command: Paseo passes its own `--settings` for some models (fast mode on Opus 5.5, ultracode), and Claude Code keeps only the last one, so a layer in the command was silently dropped for those models and the agent ran on the user's normal setup. Paseo merges `extraArgs.settings` into its own flag settings instead. Because the entry now has `options` of its own, it would no longer inherit the built-in `claude` provider's options, so the plugin copies them in (sandbox, allowed tools and so on) and merges a `claude` `extraArgs.settings` given as inline JSON under the layer; one given as a file path is not carried over. The layer holds:
 
 | Key | Value | Why |
 |---|---|---|
@@ -105,22 +106,30 @@ The `--settings` layer sits above the user's settings, so it wins. It holds:
 
 The rest of the user's Claude Code settings, such as permissions, hooks, skills and the status line, stay in effect.
 
+### Subagents
+
+Paseo's **Subagents** track shows two different things:
+
+- **The harness's own subagents**, such as Claude Code's Task tool. They run inside the agent's process, so they stay on Vertex. On Claude (Vertex) the whole Claude Code process is in Vertex mode: a subagent on another model (`haiku`, `sonnet`, `opus`) gets the selected Vertex model of that family, or the smallest selected one, and a subagent pinned to any other model still calls Vertex. OpenCode's built-in subagents use the agent's Vertex model; an agent definition in the user's own OpenCode config that names a model from another provider goes to that provider, by OpenCode's design.
+- **Paseo child agents**, started with Paseo's `create_agent` tool or `paseo run`. They are separate agents and name their own provider, which can be any provider on the host. Paseo does not make them inherit the parent's provider.
+
 ### OpenCode
 
-The OpenCode provider extends `opencode` and lists models by OpenCode's IDs: `google-vertex-anthropic/claude-sonnet-5-5@default` for Claude, `google-vertex/gemini-4-argon` for Gemini, `google-vertex/deepseek-ai/deepseek-v4.1-flash-maas` for a partner model. OpenCode reaches Vertex with those two providers of its own, using Application Default Credentials. They need the project and location, which the plugin hands over as an inline OpenCode config in `OPENCODE_CONFIG_CONTENT`:
+The OpenCode provider extends `opencode` and lists models by OpenCode's IDs: `google-vertex-anthropic/claude-sonnet-5-5@default` for Claude, `google-vertex/gemini-4-argon` for Gemini, `google-vertex/deepseek-ai/deepseek-v4.1-flash-maas` for a partner model. OpenCode reaches Vertex with those two providers of its own, using Application Default Credentials. They need the project and location, which the plugin hands over as an inline OpenCode config in `OPENCODE_CONFIG_CONTENT`. It also pins OpenCode's background model (`small_model`, for titles and summaries) to a selected model, preferring Haiku, then Flash-Lite, Flash and Sonnet, otherwise the first selected, so those calls stay on Vertex and on a model the project can call:
 
 ```json
 {
   "provider": {
     "google-vertex-anthropic": { "options": { "project": "my-project", "location": "global" }, "models": { "claude-sonnet-5-5@default": { "name": "vertex-claude-sonnet-5-5" } } },
     "google-vertex": { "options": { "project": "my-project", "location": "global" }, "models": { "gemini-4-argon": { "name": "vertex-gemini-4-argon" } } }
-  }
+  },
+  "small_model": "google-vertex-anthropic/claude-sonnet-5-5@default"
 }
 ```
 
 OpenCode merges that over the user's own config files, so the provider works with or without an `opencode.jsonc`.
 
-The variable cannot sit in the provider's `env`. Paseo runs OpenCode agents on one shared OpenCode server, and a provider's static `env` did not reach it. Instead, the plugin's `agent.open.before` hook adds the variable to each agent opened on `opencode-vertex`. Paseo gives a session whose launch environment has extra variables a dedicated OpenCode server started with that environment, and merges its own OpenCode plugin into the `OPENCODE_CONFIG_CONTENT` it finds there.
+That variable is the only one the plugin adds; nothing else reaches the agent's shell, so the user's own `gcloud` and Google SDK calls are unaffected. It cannot sit in the provider's `env`. Paseo runs OpenCode agents on one shared OpenCode server, and a provider's static `env` did not reach it. Instead, the plugin's `agent.open.before` hook adds the variable to each agent opened on `opencode-vertex`. Paseo gives a session whose launch environment has extra variables a dedicated OpenCode server started with that environment, and merges its own OpenCode plugin into the `OPENCODE_CONFIG_CONTENT` it finds there.
 
 ### Discovery
 
@@ -134,9 +143,9 @@ Discovery covers the families picked in the **Discover models** card (`shared/fa
 
 Partner ("model as a service") models need a second source because Model Garden's catalog lists only some of them: on the test project it listed Mistral and Grok, while the callable DeepSeek, GLM, GPT-OSS and Gemma models were missing. models.dev is the public catalog OpenCode itself uses; discovery takes its `google-vertex` partner models that support tool calls. If models.dev is unreachable, discovery says so and continues with the catalogs alone.
 
-Each model gets one request of at most 16 output tokens. A model that rejects that budget for its thinking (a 400 that mentions thinking or the token budget) gets one retry with 2048 tokens, so it is not reported as broken. Each model has 25 seconds, its retry included, and the whole discovery answers within 50 seconds, below the app's 60-second request limit; a model not reached by then is reported as not checked. A callable model shows its response time. Gemini's speech, image, embedding and live models are not chat models and never listed.
+Each model gets one request of at most 16 output tokens. A model that rejects that budget for its thinking (a 400 that mentions thinking or the token budget) gets one retry with 2048 tokens, so it is not reported as broken. Each model has 12 seconds, its retry included, eight run at a time, and the whole discovery, sign-in and catalog listing included, answers within 24 seconds: Paseo cuts off any plugin request after 30. A model not reached in time is reported as not checked. A callable model shows its response time. Gemini's speech, image, embedding and live models are not chat models and never listed.
 
-A publisher's catalog holds every model, enabled or not. The screen splits the result in two. **Offered models** lists the saved selection, with or without a discovery; an offered model the last Discover found not callable keeps its switch and gets a reason marker. The **Discover models** card lists only callable models that are not offered yet, plus a note counting the ones already offered. Both lists sort by family, newest first. The rest fold out under **Unavailable models**, each with the reason. A discovery that succeeds also saves the project and region, and the plugin process keeps the last result, so reopening the screen does not probe again:
+A publisher's catalog holds every model, enabled or not. The screen splits the result in two. **Offered models** lists the saved selection, with or without a discovery; an offered model the last Discover found not callable keeps its switch and gets a reason marker. The **Discover models** card lists only callable models that are not offered yet, plus a note counting the ones already offered. Both lists sort by family, newest first. The rest fold out under **Unavailable models**, each with the reason. Discover saves the project and region before it runs, and the plugin process keeps the last result, so reopening the screen does not probe again:
 
 | Result | Meaning |
 |---|---|
@@ -145,7 +154,7 @@ A publisher's catalog holds every model, enabled or not. The screen splits the r
 | Needs publisher data sharing (403) | The model requires a data-sharing agreement |
 | Permission denied (403) | The credentials lack Vertex AI permissions on the project |
 | Blocked by an organization policy | An org policy constraint forbids the model |
-| No answer in time | The model did not answer within its 25 seconds, or discovery ran out of time before reaching it |
+| No answer in time | The model did not answer within its 12 seconds, or discovery ran out of time before reaching it |
 
 ### Credentials
 
@@ -153,9 +162,9 @@ The server side reads Application Default Credentials itself: `GOOGLE_APPLICATIO
 
 ### Applying changes
 
-The screen has no Save buttons. Switches save at once and text fields about a second after typing pauses. An empty or invalid field keeps its saved value, so a half-typed entry never reaches Paseo; that also means the project cannot be cleared from the screen, only replaced. Saves run through one queue, and each builds its document from the latest saved settings when it runs, so a slow Discover or quick clicks never write back stale values. If the settings change on another device while nothing is waiting to be saved here, the fields reload.
+The screen has no Save buttons. Switches save at once and text fields about a second after typing pauses. An empty or invalid field keeps its saved value, so a half-typed entry never reaches Paseo; that also means the project cannot be cleared from the screen, only replaced. Saves run through one queue, and each builds its document from the latest saved settings when it runs, so a slow Discover or quick clicks never write back stale values. A save writes only the fields edited on this screen, so a change made on another device to a field not touched here is never written back; when nothing is waiting to be saved, the fields reload with it. Typing not yet saved when the screen closes is saved then.
 
-Every save calls the plugin's `vertex.apply` RPC, which writes the providers through the Paseo SDK's `config.patch`. Applies run one at a time, and the daemon applies each at once, with no restart. Turning a harness off, or deselecting every model that harness can run, removes its provider.
+Every save calls the plugin's `vertex.apply` RPC, which writes the providers through the Paseo SDK's `config.patch`. Applies run one at a time, and the daemon applies each at once, with no restart. Opening the settings screen, or opening an agent on one of the plugin's providers, also checks whether the providers in Paseo's config still match what this version would write, and rewrites them if not, so an upgrade takes effect without a save. The plugin never creates a provider while Paseo cannot list its providers, because the ID might belong to another plugin. Turning a harness off, or deselecting every model that harness can run, removes its provider.
 
 The plugin recognises its own provider by the description prefix `Managed by the vertex-ai Paseo plugin`. It also recognises `Managed by the paseo-vertex-models plugin`, the prefix written by earlier builds, and rewrites such a provider with the new prefix on the next apply. It never edits or removes a provider without one of these prefixes. If the chosen provider ID is already taken by another provider, it says so and leaves that provider alone.
 

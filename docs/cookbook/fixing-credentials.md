@@ -21,7 +21,7 @@
    gcloud auth application-default login
    ```
 
-3. Choose **Discover** again in **Vertex AI**. The plugin keeps a token in memory: one made from the credentials file until shortly before it expires, one from gcloud for seven minutes. Any token Google rejects with a 401 is dropped at once, so a fresh sign-in is normally picked up by the next Discover. Reloading the plugin drops the token immediately:
+3. Choose **Discover** again in **Vertex AI**. The plugin keeps a token in memory: one made from the credentials file until shortly before it expires, one from gcloud for five minutes. Any token Google rejects with a 401 is dropped at once, so a fresh sign-in is normally picked up by the next Discover. Reloading the plugin drops the token immediately:
 
    ```bash
    paseo plugin reload vertex-ai

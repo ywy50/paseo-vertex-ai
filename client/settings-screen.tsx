@@ -13,7 +13,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Switch, Text, View } from "react-native";
 import { FAMILIES, familyOf, modelOrder as newestFirst, publisherOf } from "../shared/families";
 import { applyRpc, type DiscoveredModel, type DiscoveryResult, discoverRpc, statusRpc } from "../shared/rpc";
-import { clashingIds, type Draft, draftOf, fromDraft, normalizeRegion, PROVIDER_ID, type TargetDraft } from "../shared/draft";
+import {
+  BUILT_IN_PROVIDER_IDS,
+  clashingIds,
+  type Draft,
+  draftOf,
+  fromDraft,
+  normalizeRegion,
+  PROJECT_ID,
+  PROVIDER_ID,
+  refreshDraft,
+  stillTouched,
+  type TargetDraft,
+} from "../shared/draft";
 import { REGION, type TargetKey, type VertexSettings, vertexSettings } from "../shared/settings";
 
 /** Text fields save this long after the last keystroke. */
@@ -285,7 +297,12 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     mutationFn: () => applyCall({}),
     onSettled: () => queryClient.invalidateQueries({ queryKey: ["vertex-status"] }),
   });
-  const discovery = useMutation({ mutationFn: discoverCall });
+  // A discovery Paseo cut off may still finish on the server, which keeps its result; reloading
+  // the status shows it.
+  const discovery = useMutation({
+    mutationFn: discoverCall,
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["vertex-status"] }),
+  });
 
   // Drafts for the text fields. Seeded from the saved document, kept across this screen's own
   // saves (so a save never resets what is being typed), and reloaded when the document changes
@@ -316,29 +333,33 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       return;
     }
     if (pendingRef.current || busyRef.current > 0) return;
-    // Changed elsewhere: the draft would write different values. Take the saved ones and
-    // remount the inputs, which read their text only when mounted.
-    if (JSON.stringify(fromDraft(s.values, current)) !== JSON.stringify(s.values)) {
-      setDraft(draftOf(s.values));
+    // Changed elsewhere: take the saved text for every field not edited here, and remount the
+    // inputs, which read their text only when mounted.
+    const next = refreshDraft(current, s.values);
+    if (JSON.stringify(next) !== JSON.stringify(current)) {
+      setDraft(next);
       setInputsKey((k) => k + 1);
     }
   }, [revision, syncTick]);
 
   // Stable handlers with functional updates, so an input that keeps its first callback
   // still updates the current draft.
-  const edit = useCallback((update: (d: Draft) => Draft) => {
+  const edit = useCallback((field: string, update: (d: Draft) => Draft) => {
     pendingRef.current = true;
     setPending(true);
     setDraft((current) => {
-      const next = current ? update(current) : current;
+      if (!current) return current;
+      const changed = update(current);
+      const next = { ...changed, touched: current.touched.includes(field) ? current.touched : [...current.touched, field] };
       draftRef.current = next;
       return next;
     });
   }, []);
   const onChange = useMemo(() => {
-    const top = (key: "project" | "region" | "modelLabel") => (text: string) => edit((d) => ({ ...d, [key]: text }));
+    const top = (key: "project" | "region" | "modelLabel") => (text: string) =>
+      edit(key, (d) => ({ ...d, [key]: text }));
     const target = (t: TargetKey, key: keyof TargetDraft) => (text: string) =>
-      edit((d) => ({ ...d, targets: { ...d.targets, [t]: { ...d.targets[t], [key]: text } } }));
+      edit(`${t}.${key}`, (d) => ({ ...d, targets: { ...d.targets, [t]: { ...d.targets[t], [key]: text } } }));
     return {
       project: top("project"),
       region: top("region"),
@@ -364,10 +385,21 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const commit = useCallback(
     (change?: (base: VertexSettings) => VertexSettings): Promise<boolean> => {
       const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-      // The draft a save was built from is settled only if nobody typed since.
-      const settle = (used: Draft | null) => {
-        if (draftRef.current === used) pendingRef.current = false;
-        else setPending(true); // typed during the save: autosave again
+      // The draft a save was built from is settled only if nobody typed since. A field whose text
+      // is now saved follows the saved settings again; a field whose text was rejected (too short,
+      // empty, clashing) stays touched, so the re-sync does not replace what the user is typing.
+      const settle = (used: Draft | null, saved: VertexSettings) => {
+        if (draftRef.current === used) {
+          pendingRef.current = false;
+          if (used && used.touched.length) {
+            const remaining = stillTouched(used, saved);
+            if (remaining.length !== used.touched.length) {
+              const updated = { ...used, touched: remaining };
+              draftRef.current = updated;
+              setDraft((d) => (d === used ? updated : d));
+            }
+          }
+        } else setPending(true); // typed during the save: autosave again
       };
       const run = async (): Promise<boolean> => {
         busyRef.current += 1;
@@ -379,12 +411,12 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
             const base = used ? fromDraft(s.values, used) : s.values;
             const next = change ? change(base) : base;
             if (JSON.stringify(next) === JSON.stringify(s.values)) {
-              settle(used);
+              settle(used, next);
               setUnsaved(false);
               return true;
             }
             if (await s.save(next, s.revision)) {
-              settle(used);
+              settle(used, next);
               setUnsaved(false);
               applyNow();
               await wait(50); // let the new revision reach `latest` before the next save
@@ -407,6 +439,16 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       return next;
     },
     [applyNow],
+  );
+
+  // Typing not yet saved when the screen closes is saved then; the save finishes after unmount.
+  const commitRef = useRef(commit);
+  commitRef.current = commit;
+  useEffect(
+    () => () => {
+      if (pendingRef.current) void commitRef.current();
+    },
+    [],
   );
 
   // Autosave the text fields once typing pauses.
@@ -532,8 +574,11 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     discovery.data && !discovery.data.ok
       ? (discovery.data.error ?? "No detail")
       : discovery.error
-        ? errorText(discovery.error)
+        ? /timed out/i.test(errorText(discovery.error))
+          ? "Discovery took longer than Paseo's 30-second limit for a plugin request. Its result appears here if it finishes; otherwise discover fewer families."
+          : errorText(discovery.error)
         : null;
+  const projectOk = PROJECT_ID.test(d.project.trim());
   const notes = applying.data?.notes ?? status.data?.lastApply ?? [];
   const familyCount = values.families.length;
 
@@ -546,7 +591,7 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   return (
     <View>
-      <Text style={saveError ? styles.saveError : styles.saveLine}>
+      <Text style={saveError ? styles.saveError : styles.saveLine} accessibilityLiveRegion="polite">
         {saveError ?? `Changes save automatically. ${saveState}`}
       </Text>
 
@@ -558,6 +603,7 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
             hint="The Google Cloud project that is billed for every request. Which models you can use depends on what this project has access to in Model Garden."
             initialValue={d.project}
             placeholder="my-gcp-project"
+            error={d.project.trim() && !projectOk ? "Not a Google Cloud project ID: 6 to 30 lowercase letters, digits and dashes, starting with a letter. Not saved." : null}
             onChangeText={onChange.project}
           />
           <SettingsInput
@@ -626,14 +672,14 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
             hint={
               discovery.isPending
                 ? "Finding the models and sending each one a short test request…"
-                : !d.project.trim()
-                  ? "Enter the project ID first"
+                : !projectOk
+                  ? "Enter a valid project ID first"
                   : result?.credentials
                     ? `Signed in with ${result.credentials}`
                     : "Uses Application Default Credentials on the daemon machine (gcloud auth application-default login)"
             }
             actionLabel={discovery.isPending ? "Checking…" : "Discover"}
-            disabled={discovery.isPending || !d.project.trim() || familyCount === 0}
+            disabled={discovery.isPending || !projectOk || familyCount === 0}
             onPress={() => void runDiscovery()}
           />
           {discoveryError ? <SettingsRow label="Discovery failed" error={discoveryError} /> : null}
@@ -724,7 +770,9 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
                 error={
                   !PROVIDER_ID.test(td.providerId.trim())
                     ? "Lowercase letters, digits and dashes, starting with a letter. Not saved."
-                    : clashingIds(d).has(td.providerId.trim())
+                    : BUILT_IN_PROVIDER_IDS.includes(td.providerId.trim())
+                      ? "That is one of Paseo's built-in providers. Not saved."
+                      : clashingIds(d).has(td.providerId.trim())
                       ? "Another harness here already uses this ID. Neither ID is saved until they differ."
                       : null
                 }

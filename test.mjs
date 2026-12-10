@@ -3,13 +3,15 @@ import assert from "node:assert/strict";
 import contribute from "./index.server.ts";
 import { FAMILIES, familyOf, maasEndpointModel, modelOrder, publisherOf } from "./shared/families.ts";
 import { vertexSettingsSchema } from "./shared/settings.ts";
-import { claudeSettingsLayer, claudeTarget } from "./server/targets/claude.ts";
-import { openCodeConfig, openCodeTarget } from "./server/targets/opencode.ts";
-import { apply, isManaged, targetStates } from "./server/apply.ts";
+import { claudeOptions, claudeSettingsLayer, claudeTarget } from "./server/targets/claude.ts";
+import { openCodeConfig, openCodeTarget, smallModelOf } from "./server/targets/opencode.ts";
+import { apply, isManaged, needsApply, targetStates } from "./server/apply.ts";
 import { LEGACY_MARKERS, MANAGED_MARKER } from "./server/targets/types.ts";
 import { classify, dropToken, host, probe, wantsMoreTokens } from "./server/gcp.ts";
-import { draftOf, fromDraft } from "./shared/draft.ts";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { draftOf, fromDraft, PROJECT_ID, refreshDraft, usableProviderId } from "./shared/draft.ts";
+import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { builtinModules } from "node:module";
+import { dirname, normalize } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -20,6 +22,8 @@ function fakePaseo(providers = {}) {
   const state = { providers: structuredClone(providers), patches: [] };
   return {
     state,
+    // The daemon's provider list, as providers.listAvailable answers it.
+    providers: { listAvailable: async () => ({ providers: [], fetchedAt: "", requestId: "r" }) },
     config: {
       get: async () => ({ requestId: "r", config: { providers: structuredClone(state.providers) } }),
       patch: async (patch) => {
@@ -83,7 +87,10 @@ test("Claude Code gets Vertex mode, aliases for every family, and identity overr
   const entry = claudeTarget.providerConfig(s, models);
   assert.equal(entry.extends, "claude");
   assert.ok(entry.description.startsWith(MANAGED_MARKER));
-  assert.equal(entry.command[1], "--settings");
+  // The layer must not be a --settings in the command: Paseo adds its own --settings for fast-mode
+  // models (Opus 5.5) and Claude Code keeps only the last one. As extraArgs.settings Paseo merges it.
+  assert.deepEqual(entry.command, ["claude"]);
+  assert.deepEqual(JSON.parse(entry.options.extraArgs.settings), layer);
 });
 
 test("OpenCode gets each model under its own Vertex provider and ID form", () => {
@@ -199,17 +206,21 @@ test("a provider that only mentions a marker, or has none, is still foreign", as
 
 test("a draft that would give two harnesses one provider ID keeps both saved IDs", () => {
   const values = settings();
-  const clash = draftOf(values);
+  const touch = (d, ...fields) => ({ ...d, touched: fields });
+  const clash = touch(draftOf(values), "claude.providerId");
   clash.targets.claude.providerId = "opencode-vertex";
   const out = fromDraft(values, clash);
   assert.equal(out.targets.claude.providerId, "claude-vertex");
   assert.equal(out.targets.opencode.providerId, "opencode-vertex");
-  const rename = draftOf(values);
+  const rename = touch(draftOf(values), "claude.providerId");
   rename.targets.claude.providerId = "claude-gcp";
   assert.equal(fromDraft(values, rename).targets.claude.providerId, "claude-gcp");
-  const region = draftOf(values);
+  const region = touch(draftOf(values), "region");
   region.region = " US-East5 ";
   assert.equal(fromDraft(values, region).region, "us-east5");
+  const builtIn = touch(draftOf(values), "claude.providerId");
+  builtIn.targets.claude.providerId = "claude";
+  assert.equal(fromDraft(values, builtIn).targets.claude.providerId, "claude-vertex", "a built-in provider ID is never taken");
 });
 
 test("apply leaves a shared provider ID alone, whatever each harness wants", async () => {
@@ -300,4 +311,162 @@ test("a probe refused for its thinking budget is retried once with more room", a
     else process.env.GOOGLE_APPLICATION_CREDENTIALS = oldEnv;
     dropToken();
   }
+});
+
+/**
+ * Paseo installs Git, npm and registry plugins without node_modules: it supplies its own runtime
+ * packages and compiles each entry with boundary rules that reject anything else, even a
+ * type-only import. A checkout with node_modules hides such a mistake, so this test checks the
+ * imports themselves. v0.1.0 shipped `import type ... from "@getpaseo/client"` and failed to install.
+ */
+// Mirrors Paseo 0.19.3's plugin compiler (checkSourceImports, runtimeSpecifierError) and what each
+// runtime supplies: the server gets the SDK's server entries, zod and Node builtins; the client
+// gets React, React Native, zod, React Query and the SDK's client entries; shared/ gets only
+// what both have.
+const RUNTIME_PACKAGES = {
+  server: [/^node:/, new RegExp(`^(${builtinModules.join("|").replace(/\//g, "\\/")})(\\/|$)`), /^zod(\/|$)/, /^@getpaseo\/plugin$/, /^@getpaseo\/plugin\/server(\/(provider|usage|acp))?$/],
+  client: [/^react(\/jsx-runtime)?$/, /^react-native$/, /^zod(\/|$)/, /^@tanstack\/react-query$/, /^@getpaseo\/plugin$/, /^@getpaseo\/plugin\/client(\/(ui|react-native))?$/],
+  shared: [/^zod(\/|$)/, /^@getpaseo\/plugin$/],
+};
+
+async function sourceFiles(dir) {
+  const out = [];
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...(await sourceFiles(path)));
+    else if (/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(entry.name)) out.push(path);
+  }
+  return out;
+}
+
+function importsOf(text) {
+  const specifiers = [];
+  const pattern = /(?:^|\n)\s*(?:import|export)\s[^;]*?from\s*["']([^"']+)["']|import\s*\(\s*["']([^"']+)["']\s*\)|(?:^|\n)\s*import\s*["']([^"']+)["']|require\s*\(\s*["']([^"']+)["']\s*\)|\/\/\/\s*<reference\s+(?:types|path)=["']([^"']+)["']/g;
+  for (const m of text.matchAll(pattern)) specifiers.push(m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5]);
+  return specifiers;
+}
+
+test("runtime code imports only packages Paseo supplies, and respects the client/server boundary", async () => {
+  const runtimes = [
+    ["server", ["index.server.ts", ...(await sourceFiles("server"))]],
+    ["client", ["index.client.tsx", ...(await sourceFiles("client"))]],
+    ["shared", await sourceFiles("shared")],
+  ];
+  const problems = [];
+  for (const [runtime, files] of runtimes) {
+    for (const file of files) {
+      for (const spec of importsOf(await readFile(file, "utf8"))) {
+        if (spec.startsWith(".")) {
+          // Classify the file the import resolves to, as Paseo's compiler does: each entry may
+          // import its own folder and shared/, and shared/ only itself.
+          const target = normalize(join(dirname(file), spec)).replace(/\\/g, "/");
+          const owner = /^index\.server(\.|$)/.test(target) || /^server(\/|$)/.test(target)
+            ? "server"
+            : /^index\.client(\.|$)/.test(target) || /^client(\/|$)/.test(target)
+              ? "client"
+              : /^shared(\/|$)/.test(target)
+                ? "shared"
+                : "outside";
+          const allowed = runtime === "shared" ? ["shared"] : [runtime, "shared"];
+          if (!allowed.includes(owner)) problems.push(`${file}: ${runtime} imports ${spec}, which is ${owner === "outside" ? "outside client/, server/ and shared/" : `${owner} code`}`);
+          continue;
+        }
+        if (!RUNTIME_PACKAGES[runtime].some((re) => re.test(spec))) problems.push(`${file}: ${runtime} imports ${spec}`);
+      }
+    }
+  }
+  assert.deepEqual(problems, []);
+  // The checker itself catches the v0.1.0 mistake.
+  assert.deepEqual(importsOf('import type { PaseoApi } from "@getpaseo/client";'), ["@getpaseo/client"]);
+});
+
+test("only fields edited here overlay the saved settings, so another device's changes survive", () => {
+  const before = settings({ project: "first-project" });
+  const draft = { ...draftOf(before), touched: ["modelLabel"] };
+  draft.modelLabel = "gcp-{id}";
+  // Another device renames the Claude provider label meanwhile.
+  const now = { ...before, targets: { ...before.targets, claude: { ...before.targets.claude, label: "Claude (GCP)" } } };
+  const out = fromDraft(now, draft);
+  assert.equal(out.modelLabel, "gcp-{id}");
+  assert.equal(out.targets.claude.label, "Claude (GCP)", "the untouched label is not written back");
+  const refreshed = refreshDraft(draft, now);
+  assert.equal(refreshed.targets.claude.label, "Claude (GCP)");
+  assert.equal(refreshed.modelLabel, "gcp-{id}", "the edit in progress is kept");
+});
+
+test("project IDs follow Google's rules", () => {
+  for (const ok of ["demo-project", "my-proj-123456", "example.com:my-project"]) assert.ok(PROJECT_ID.test(ok), ok);
+  for (const bad of ["Demo", "abc", "proj-", "1project", "my project", "a/b", "x".repeat(31)]) assert.ok(!PROJECT_ID.test(bad), bad);
+  const d = { ...draftOf(settings()), touched: ["project"], project: "bad id" };
+  assert.equal(fromDraft(settings(), d).project, "demo-project", "an invalid project is not saved");
+  assert.equal(usableProviderId("opencode"), false);
+  assert.equal(usableProviderId("my-vertex"), true);
+});
+
+test("apply never writes a provider ID the daemon already knows, built-in or from another plugin", async () => {
+  const paseo = fakePaseo();
+  paseo.providers = { listAvailable: async () => ({ providers: [{ provider: "claude", available: true }, { provider: "other-plugin-provider", available: true }] }) };
+  const base = settings({ models: ["claude-haiku-5-5"] });
+  const s = { ...base, targets: { ...base.targets, claude: { ...base.targets.claude, providerId: "other-plugin-provider" } } };
+  const result = await apply(paseo, s);
+  assert.equal(paseo.state.providers["other-plugin-provider"], undefined);
+  assert.match(result.notes.join("\n"), /not written by this plugin/);
+  const states = await targetStates(paseo, s);
+  assert.equal(states.find((t) => t.target === "claude").foreign, true);
+});
+
+test("OpenCode agents get only the inline config, with the background model on Vertex", () => {
+  const s = settings({ models: ["claude-opus-5-5", "claude-haiku-5-5", "gemini-4-argon"] });
+  const env = openCodeTarget.launchEnv(s, s.models);
+  assert.deepEqual(Object.keys(env), ["OPENCODE_CONFIG_CONTENT"], "no GOOGLE_* variables leak into the agent's shell");
+  assert.equal(JSON.parse(env.OPENCODE_CONFIG_CONTENT).small_model, "google-vertex-anthropic/claude-haiku-5-5@default");
+  assert.equal(smallModelOf(["claude-opus-5-5", "gemini-3.5-flash-lite", "gemini-3.5-flash"]), "gemini-3.5-flash-lite");
+  assert.equal(smallModelOf(["deepseek-ai/deepseek-v4.1-flash-maas"]), "deepseek-ai/deepseek-v4.1-flash-maas");
+});
+
+test("without the daemon's provider list, apply updates its own providers but creates none", async () => {
+  const own = { extends: "claude", description: `${MANAGED_MARKER}. old`, command: ["claude"] };
+  const paseo = fakePaseo({ "claude-vertex": own });
+  paseo.providers = { listAvailable: async () => ({ providers: [], error: "not ready" }) };
+  const result = await apply(paseo, settings({ models: ["claude-haiku-5-5", "gemini-4-argon"] }));
+  assert.ok(paseo.state.providers["claude-vertex"].options, "the owned entry is updated");
+  assert.equal(paseo.state.providers["opencode-vertex"], undefined, "no new provider without the list");
+  assert.match(result.notes.join("\n"), /not created yet/);
+});
+
+test("a provider written by an older version is detected and rewritten", async () => {
+  const s = settings({ models: ["claude-opus-5-5"] });
+  const old = { ...claudeTarget.providerConfig(s, s.models), command: ["claude", "--settings", "{}"] };
+  delete old.options;
+  const paseo = fakePaseo({ "claude-vertex": old });
+  const off = { ...s, targets: { ...s.targets, opencode: { ...s.targets.opencode, enabled: false } } };
+  assert.equal(await needsApply(paseo, off), true);
+  await apply(paseo, off);
+  assert.deepEqual(paseo.state.providers["claude-vertex"].command, ["claude"]);
+  assert.equal(await needsApply(paseo, off), false, "nothing left to do once rewritten");
+});
+
+test("Claude (Vertex) keeps the base claude provider's options and merges its settings under the layer", () => {
+  const layer = { env: { CLAUDE_CODE_USE_VERTEX: "1" }, modelOverrides: { a: "a" } };
+  const base = { sandbox: { enabled: true }, allowedTools: ["Read"], extraArgs: { settings: JSON.stringify({ env: { MINE: "1", CLAUDE_CODE_USE_VERTEX: "0" }, permissions: { allow: ["Bash"] } }), verbose: null } };
+  const out = claudeOptions(layer, base);
+  assert.deepEqual(out.sandbox, { enabled: true });
+  assert.deepEqual(out.allowedTools, ["Read"]);
+  assert.equal(out.extraArgs.verbose, null);
+  const merged = JSON.parse(out.extraArgs.settings);
+  assert.equal(merged.env.CLAUDE_CODE_USE_VERTEX, "1", "the layer wins");
+  assert.equal(merged.env.MINE, "1");
+  assert.deepEqual(merged.permissions, { allow: ["Bash"] });
+  const fromPath = claudeOptions(layer, { extraArgs: { settings: "~/my-settings.json" } });
+  assert.deepEqual(JSON.parse(fromPath.extraArgs.settings).env, layer.env, "a settings file path is not merged");
+});
+
+test("after a save, rejected or half-typed fields stay marked as edited", async () => {
+  const { stillTouched } = await import("./shared/draft.ts");
+  const values = settings();
+  const d = { ...draftOf(values), touched: ["project", "modelLabel", "claude.label"] };
+  d.project = "my-p";
+  d.modelLabel = "vertex-{id}";
+  d.targets.claude.label = "";
+  assert.deepEqual(stillTouched(d, values), ["project", "claude.label"], "the saved label text is settled; the rest is not");
 });

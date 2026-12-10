@@ -24,6 +24,8 @@ export interface Target {
   id: TargetKey;
   /** Harness name shown in the settings screen. */
   name: string;
+  /** The Paseo provider the entry extends; its configured options carry over. */
+  base: "claude" | "opencode";
   /** Which selected models this harness can run. */
   supports(modelId: string): boolean;
   /**
@@ -33,7 +35,7 @@ export interface Target {
    */
   launchEnv?(settings: VertexSettings, models: string[]): Record<string, string>;
   /** The agents.providers entry. Called only with at least one supported model selected. */
-  providerConfig(settings: VertexSettings, models: string[]): Record<string, unknown>;
+  providerConfig(settings: VertexSettings, models: string[], baseOptions?: Record<string, unknown>): Record<string, unknown>;
 }
 
 export function options(settings: VertexSettings, target: Target): TargetOptions {

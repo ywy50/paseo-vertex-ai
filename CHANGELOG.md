@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-10
+
+- Fix installing from GitHub or the registry: the build failed with "Could not resolve type dependency @getpaseo/client". A test now checks every import against what Paseo supplies to plugins.
+- Fix Claude (Vertex) on Opus 5.5 and other fast-mode models: Paseo's own settings replaced the plugin's Vertex settings, so those agents ran on the user's normal Claude Code setup instead of Vertex. The Vertex settings now reach Claude Code in a way Paseo merges with its own.
+- Fix Discover timing out on slower projects: it now answers within Paseo's 30-second limit for a plugin request, and models not reached in time show as not checked.
+- A provider ID can no longer take over a built-in provider or one from another plugin.
+- OpenCode (Vertex) agents no longer get Google Cloud environment variables in their shell, and OpenCode's background model for titles and summaries stays on a selected Vertex model.
+- Providers written by an earlier version are rewritten automatically the next time the settings screen or one of their agents opens, so the Opus fix needs no manual step.
+- Claude (Vertex) keeps the options set on the built-in Claude provider, such as sandbox and allowed tools.
+- Saving writes only the fields edited on the screen, so changes made on another device are kept; text that cannot be saved yet stays in its field; typing is saved when the screen closes; project IDs are checked.
+
 ## [0.1.0] - 2026-12-10
 
 First release.
