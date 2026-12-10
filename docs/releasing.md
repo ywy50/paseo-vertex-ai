@@ -56,11 +56,11 @@ If a workflow fails transiently before publishing, rerun it. Fix source failures
 
 ## Submit the registry update
 
-The repository is private, so the plugin is not in Paseo's registry yet. A registry listing needs the repository public first; that is the owner's decision. Until then, install from the release archive, from the checkout, or with `paseo plugin install github:ywy50/paseo-vertex-ai --ref vX.Y.Z` on a machine whose Git can read the private repository.
-
-Once the repository is public, open [Paseo's live issue chooser](https://github.com/getpaseo/plugins/issues/new/choose) after verifying the release archive. Select the form Paseo currently offers for plugin submissions or registry updates. If the chooser directs submissions elsewhere, follow that route. The chooser lists the available forms even when their titles or filenames change.
+After verifying the release archive, open [Paseo's live issue chooser](https://github.com/getpaseo/plugins/issues/new/choose). Select the form Paseo currently offers for plugin submissions or registry updates. If the chooser directs submissions elsewhere, follow that route. The chooser lists the available forms even when their titles or filenames change.
 
 Follow the selected form's current instructions, fields, categories, and labels. For a version update, identify the existing listing and provide the published tag, its full commit SHA, and a short change summary in the appropriate fields.
+
+The first submission was getpaseo/plugins issue "Vertex AI (Gemini Platform)" for `v0.1.0`; later ones are titled "Update Vertex AI (Gemini Platform) to vX.Y.Z", and name the existing listing, the tag's full commit SHA and what changed, the same way as the Claude Auth Switch updates.
 
 For CLI submissions, list the upstream templates at release time. This reads the registry repository's current default branch and prints links to the files it contains.
 

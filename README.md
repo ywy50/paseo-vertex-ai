@@ -16,7 +16,7 @@ Install the plugin from this checkout:
 paseo plugin install /absolute/path/to/paseo-vertex-ai
 ```
 
-Or a released version from GitHub, on a machine whose Git can read this private repository. Replace the tag with the release you want:
+Or a released version from GitHub. Replace the tag with the release you want:
 
 ```bash
 paseo plugin install github:ywy50/paseo-vertex-ai --ref v0.1.0
