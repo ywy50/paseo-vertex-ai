@@ -1,0 +1,44 @@
+{
+  "name": "paseo-vertex-ai",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Run Claude, Gemini and partner models from your Google Cloud project's Model Garden on Gemini Platform (Vertex AI), through Claude Code and OpenCode providers in Paseo.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ywy50/paseo-vertex-ai.git"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test.mjs test-release.mjs",
+    "screenshots": "node tools/screenshots.mjs"
+  },
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/",
+    "README.md",
+    "LICENSE",
+    "assets/"
+  ],
+  "devDependencies": {
+    "@getpaseo/plugin": "0.19.3",
+    "@playwright/test": "^1.65.1",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^22.20.7",
+    "@types/react": "~19.2.0",
+    "esbuild": "^0.28.2",
+    "react": "19.1.0",
+    "react-dom": "^19.1.0",
+    "react-native": "0.81.5",
+    "react-native-web": "^0.21.2",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "zod": "^4.4.3"
+  }
+}

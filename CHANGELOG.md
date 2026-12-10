@@ -1,0 +1,16 @@
+# Changelog
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-10
+
+First release.
+
+- Set a Google Cloud project and region inside Paseo, and discover which Vertex AI models that project can call. Each model gets one short test request and shows its response time, or the reason it is unavailable.
+- Choose which model families Discover looks for, as chips in one card: Claude Opus, Sonnet, Haiku and Fable; Gemini 4, Pro and Flash; and partner models DeepSeek, Grok, Llama, Mistral, GLM, GPT-OSS, Qwen and Gemma. Pressing a group name switches the whole group.
+- **Claude (Vertex)**: a provider that runs Claude Code in its own Vertex mode with the selected Claude models. It works even when the user's Claude Code settings point at a gateway.
+- **OpenCode (Vertex)**: a provider that runs OpenCode with its Vertex providers and the selected Claude, Gemini and partner models, with or without the user's own OpenCode config.
+- Every change saves itself and updates the providers in Paseo at once, without a restart. Half-typed or invalid values are not saved.
+- A **Vertex AI** sidebar row and a Command Center item open the settings.
+- Show the offered models in their own card above Discover, with or without a discovery. An offered model that is no longer callable keeps its switch and gets the same reason marker as unavailable models. Discovery results list only callable models not offered yet; switching one on moves it up, and a note counts the ones already offered.
+- Mark each unavailable model with an icon and a colour for its reason: muted for not enabled, amber for models that need publisher data sharing (marked not recommended, with why), soft red for organization policy blocks and denied permissions. The Unavailable models row shows how many there are of each.

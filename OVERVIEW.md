@@ -1,0 +1,38 @@
+Runs Claude, Gemini and partner models such as DeepSeek, Grok, GLM, GPT-OSS and Gemma from your own Google Cloud project on Gemini Platform (Vertex AI), inside Paseo. You choose the project and region in the plugin's settings, pick which model families to look for, see which of those models the project can call, and pick the ones to offer. The plugin then adds a Claude Code provider and an OpenCode provider for them.
+
+## How it works
+
+The plugin adds providers that extend Paseo's built-in ones. No proxy or gateway is involved.
+
+- **Claude (Vertex)** runs your installed Claude Code in its own Vertex AI mode, with the Claude models you selected. The Vertex settings reach Claude Code as a command-line settings layer above your own Claude Code settings, so it works even when your normal setup points somewhere else, such as a gateway. Claude Code's usual settings, skills and permissions stay in effect.
+- **OpenCode (Vertex)** runs your installed OpenCode with its own Vertex providers, with the Claude, Gemini and partner models you selected. The project and models reach OpenCode as an inline config added when each agent starts, so it works with or without your own OpenCode config.
+
+## Setup
+
+- Claude Code, OpenCode, or both installed on the daemon machine.
+- Application Default Credentials on the daemon machine, from `gcloud auth application-default login` or a service account key in `GOOGLE_APPLICATION_CREDENTIALS`. The plugin reads user and service account credentials itself. For other credential types it asks `gcloud`.
+- A Google Cloud project with the Vertex AI API on and access to the models you want, through Model Garden.
+
+Choose Vertex AI in the sidebar. Enter the project ID and region, switch on the families to look for, then choose Discover.
+
+## Settings
+
+- **Project ID and region.** `global` uses the global endpoint. Any other value is a Vertex region.
+- **Offered models.** The models you switched on, live in Paseo, shown whether or not you have run Discover. One that stops answering is marked with the reason and can be switched off.
+- **Discover models.** Chips for the families to look for, one row per group: Claude Opus, Sonnet, Haiku and Fable; Gemini 4, Pro and Flash; and partner models DeepSeek, Grok, Llama, Mistral, GLM, GPT-OSS, Qwen and Gemma. Pressing a group name switches the whole group. Discover sends each model one short request, to show whether your project can call it and how fast it answered. A model that needs more room to think gets one larger retry; each model has 25 seconds, and the whole discovery answers within 50. The results list the callable models you have not offered yet, with which harnesses can run them; switching one on moves it to Offered models. The rest, such as models not enabled in Model Garden, fold out under Unavailable models, each marked with its reason. Models that need publisher data sharing are marked not recommended. A successful discovery also saves the project and region.
+- **Claude Code and OpenCode.** Turn each provider on or off, and set its ID, its label, and the command.
+- **Name in Paseo's model picker.** How each model is named when you choose a model for an agent. The default is `vertex-` followed by the model ID, which stays readable when the picker shortens long names.
+
+Every change saves itself: switches at once, text fields a moment after you stop typing. An empty or invalid entry is not saved, so a half-typed value never reaches Paseo. Each save writes the providers into Paseo's configuration at once. No restart is needed. Turning a provider off, or deselecting every model it can run, removes it.
+
+## Data and permissions
+
+The plugin talks to Google: the OAuth token endpoint, to turn your credentials into an access token, and the Vertex AI API, for the catalogs and the test requests. When a partner family is switched on, it also downloads the public model list from models.dev, because Google's catalog misses some partner models. That request carries nothing about you or your project. Agents send their prompts to Vertex AI through Claude Code or OpenCode. Usage is billed to your project.
+
+The plugin changes Paseo's configuration only for the providers it owns. It finds them by their description, so it never edits or removes another provider. For OpenCode agents it adds the Vertex config to the agent's launch environment.
+
+## Limits
+
+- Claude Code runs only the Claude models. Gemini and partner models are offered through OpenCode.
+- The context window of each model is the harness's own value for that model. The plugin does not set it.
+- Requires Paseo 0.19.3 or later. Tested on macOS.

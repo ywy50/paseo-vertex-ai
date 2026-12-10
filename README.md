@@ -1,0 +1,235 @@
+# Vertex AI (Gemini Platform) for Paseo
+
+A Paseo plugin that runs Claude, Gemini and partner models (DeepSeek, Grok, GLM, GPT-OSS, Gemma, ...) from your own Google Cloud project on Gemini Platform (Vertex AI). You set the project in Paseo, choose which model families to discover, pick the models the project can call, and get a Claude Code provider and an OpenCode provider for them. It needs nothing else on the machine but the harness and Google credentials.
+
+## Quick start
+
+Sign in to Google on the daemon machine. The harnesses' Vertex modes and the plugin all use these credentials:
+
+```bash
+gcloud auth application-default login
+```
+
+Install the plugin from this checkout:
+
+```bash
+paseo plugin install /absolute/path/to/paseo-vertex-ai
+```
+
+Or a released version from GitHub, on a machine whose Git can read this private repository. Replace the tag with the release you want:
+
+```bash
+paseo plugin install github:ywy50/paseo-vertex-ai --ref v0.1.0
+```
+
+Then, in Paseo:
+
+1. Choose **Vertex AI** in the sidebar. **Settings → Plugins** (the cog) and **Vertex AI (Gemini Platform) settings** in the Command Center open the same screen.
+2. Enter the **Project ID** and **Region** (`global` works for most projects).
+3. In **Discover models**, pick the families to look for (the chips; a group name switches the whole group), then choose **Discover**.
+4. Switch on the models to offer. They move up into **Offered models**, which lists what is live in Paseo.
+5. Pick **Claude (Vertex)** or **OpenCode (Vertex)** as the provider for a new agent, with a model such as `vertex-claude-sonnet-5-5` or `vertex-gemini-4-argon`.
+
+Plugins must be enabled on the daemon first: **Settings → Plugins → Enable plugins**.
+
+Everything below is detail.
+
+## Interface previews
+
+The settings screen after **Discover**: the offered models on top (one of them no longer callable), then the filter, the new callable models and the unavailable models, folded out:
+
+![Vertex AI (Gemini Platform) settings: project, family chips, discovered models, harnesses and status](assets/settings.png)
+
+Discover up close: the family chips, the new callable models, and why the rest are unavailable. Models that need publisher data sharing are marked not recommended:
+
+![The Discover models card with family chips, results and reason markers](assets/discover.png)
+
+On a phone, text fields stack under their labels:
+
+![The same screen at phone width](assets/settings-compact.png)
+
+These previews render the plugin's real settings component with demo data and a demo project. The settings controls around it are stand-ins drawn by `tools/preview`, not a full Paseo window. They contain no real project, credentials or session content.
+
+## Runbooks
+
+Recipes for problems people hit, one per file in `docs/cookbook/`: ground rules, steps, background, verify.
+
+| Problem | Recipe |
+|---|---|
+| A selected model does not show up when choosing a model for an agent | [A model is missing from Paseo's model picker](docs/cookbook/a-model-is-missing-from-the-picker.md) |
+| An OpenCode (Vertex) agent fails with "Model not found" | [An OpenCode (Vertex) agent says "Model not found"](docs/cookbook/opencode-says-model-not-found.md) |
+| Discover fails with a credentials or token error | [Fixing Google credentials](docs/cookbook/fixing-credentials.md) |
+| You want the plugin and its providers gone | [Removing the plugin cleanly](docs/cookbook/removing-the-plugin-cleanly.md) |
+
+---
+
+## How it works
+
+The plugin owns one provider per harness in Paseo's configuration:
+
+| Harness | Provider (default ID) | Models it offers |
+|---|---|---|
+| Claude Code | `claude-vertex`, extends `claude` | Claude only. Claude Code speaks only Anthropic's API |
+| OpenCode | `opencode-vertex`, extends `opencode` | Claude, Gemini and partner models |
+
+Each selected model goes to every harness that can run it.
+
+### Claude Code
+
+The Claude Code provider looks like this:
+
+```json
+{
+  "extends": "claude",
+  "label": "Claude (Vertex)",
+  "description": "Managed by the vertex-ai Paseo plugin. Vertex AI, project my-project, region global.",
+  "command": ["claude", "--settings", "{\"env\":{\"CLAUDE_CODE_USE_VERTEX\":\"1\", ...}, \"modelOverrides\":{...}}"],
+  "models": [{ "id": "claude-sonnet-5-5", "label": "vertex-claude-sonnet-5-5", "isDefault": true }]
+}
+```
+
+`extends: "claude"` reuses Paseo's built-in Claude Code integration. Only the launch command and the model list differ.
+
+### Why a `--settings` layer instead of `env`
+
+Claude Code applies the `env` block of `~/.claude/settings.json` over its process environment. A Vertex switch set in the provider's `env` would lose to a user setup that points Claude Code at something else, such as a gateway.
+
+The `--settings` layer sits above the user's settings, so it wins. It holds:
+
+| Key | Value | Why |
+|---|---|---|
+| `env.CLAUDE_CODE_USE_VERTEX` | `1` | Claude Code's own Vertex mode |
+| `env.ANTHROPIC_VERTEX_PROJECT_ID`, `env.CLOUD_ML_REGION` | the project and region | Where the calls go |
+| `env.ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL` | the newest selected model of each family | Claude Code resolves these aliases internally, for example for its background Haiku calls. A family with no selected model falls back to the smallest selected model |
+| `modelOverrides` | each model mapped to itself | Neutralises a user-level override for the same ID, such as one that maps it to a gateway's model name |
+
+The rest of the user's Claude Code settings, such as permissions, hooks, skills and the status line, stay in effect.
+
+### OpenCode
+
+The OpenCode provider extends `opencode` and lists models by OpenCode's IDs: `google-vertex-anthropic/claude-sonnet-5-5@default` for Claude, `google-vertex/gemini-4-argon` for Gemini, `google-vertex/deepseek-ai/deepseek-v4.1-flash-maas` for a partner model. OpenCode reaches Vertex with those two providers of its own, using Application Default Credentials. They need the project and location, which the plugin hands over as an inline OpenCode config in `OPENCODE_CONFIG_CONTENT`:
+
+```json
+{
+  "provider": {
+    "google-vertex-anthropic": { "options": { "project": "my-project", "location": "global" }, "models": { "claude-sonnet-5-5@default": { "name": "vertex-claude-sonnet-5-5" } } },
+    "google-vertex": { "options": { "project": "my-project", "location": "global" }, "models": { "gemini-4-argon": { "name": "vertex-gemini-4-argon" } } }
+  }
+}
+```
+
+OpenCode merges that over the user's own config files, so the provider works with or without an `opencode.jsonc`.
+
+The variable cannot sit in the provider's `env`. Paseo runs OpenCode agents on one shared OpenCode server, and a provider's static `env` did not reach it. Instead, the plugin's `agent.open.before` hook adds the variable to each agent opened on `opencode-vertex`. Paseo gives a session whose launch environment has extra variables a dedicated OpenCode server started with that environment, and merges its own OpenCode plugin into the `OPENCODE_CONFIG_CONTENT` it finds there.
+
+### Discovery
+
+Discovery covers the families picked in the **Discover models** card (`shared/families.ts`). Each group is one row of chips; pressing a group name switches all its families on or off:
+
+| Group | Families | Where the IDs come from | Probe |
+|---|---|---|---|
+| Claude | Opus, Sonnet, Haiku, Fable | Model Garden catalog of `anthropic` | `rawPredict`, Anthropic's format |
+| Gemini | Gemini 4, Pro, Flash | Model Garden catalog of `google` | `generateContent` |
+| Partner models | DeepSeek, Grok, Llama, Mistral, GLM, GPT-OSS, Qwen, Gemma | Model Garden catalogs of the partner publishers, plus models.dev | Vertex's OpenAI-compatible endpoint, `endpoints/openapi/chat/completions` |
+
+Partner ("model as a service") models need a second source because Model Garden's catalog lists only some of them: on the test project it listed Mistral and Grok, while the callable DeepSeek, GLM, GPT-OSS and Gemma models were missing. models.dev is the public catalog OpenCode itself uses; discovery takes its `google-vertex` partner models that support tool calls. If models.dev is unreachable, discovery says so and continues with the catalogs alone.
+
+Each model gets one request of at most 16 output tokens. A model that rejects that budget for its thinking (a 400 that mentions thinking or the token budget) gets one retry with 2048 tokens, so it is not reported as broken. Each model has 25 seconds, its retry included, and the whole discovery answers within 50 seconds, below the app's 60-second request limit; a model not reached by then is reported as not checked. A callable model shows its response time. Gemini's speech, image, embedding and live models are not chat models and never listed.
+
+A publisher's catalog holds every model, enabled or not. The screen splits the result in two. **Offered models** lists the saved selection, with or without a discovery; an offered model the last Discover found not callable keeps its switch and gets a reason marker. The **Discover models** card lists only callable models that are not offered yet, plus a note counting the ones already offered. Both lists sort by family, newest first. The rest fold out under **Unavailable models**, each with the reason. A discovery that succeeds also saves the project and region, and the plugin process keeps the last result, so reopening the screen does not probe again:
+
+| Result | Meaning |
+|---|---|
+| Callable (200) | The project can use it |
+| Not enabled (404) | The project cannot use it: not enabled in Model Garden, or not available to the project |
+| Needs publisher data sharing (403) | The model requires a data-sharing agreement |
+| Permission denied (403) | The credentials lack Vertex AI permissions on the project |
+| Blocked by an organization policy | An org policy constraint forbids the model |
+| No answer in time | The model did not answer within its 25 seconds, or discovery ran out of time before reaching it |
+
+### Credentials
+
+The server side reads Application Default Credentials itself: `GOOGLE_APPLICATION_CREDENTIALS`, or `~/.config/gcloud/application_default_credentials.json`. It handles `authorized_user` and `service_account` files. Any other type falls back to `gcloud auth application-default print-access-token`. Tokens stay in memory and are never logged.
+
+### Applying changes
+
+The screen has no Save buttons. Switches save at once and text fields about a second after typing pauses. An empty or invalid field keeps its saved value, so a half-typed entry never reaches Paseo; that also means the project cannot be cleared from the screen, only replaced. Saves run through one queue, and each builds its document from the latest saved settings when it runs, so a slow Discover or quick clicks never write back stale values. If the settings change on another device while nothing is waiting to be saved here, the fields reload.
+
+Every save calls the plugin's `vertex.apply` RPC, which writes the providers through the Paseo SDK's `config.patch`. Applies run one at a time, and the daemon applies each at once, with no restart. Turning a harness off, or deselecting every model that harness can run, removes its provider.
+
+The plugin recognises its own provider by the description prefix `Managed by the vertex-ai Paseo plugin`. It also recognises `Managed by the paseo-vertex-models plugin`, the prefix written by earlier builds, and rewrites such a provider with the new prefix on the next apply. It never edits or removes a provider without one of these prefixes. If the chosen provider ID is already taken by another provider, it says so and leaves that provider alone.
+
+## Adding a harness
+
+Each harness is a target in `server/targets/`. A target extends one of Paseo's first-class providers, says which models it supports, and returns its `agents.providers` entry. A target whose settings cannot travel in the provider entry returns them from `launchEnv`, which the `agent.open.before` hook adds at launch:
+
+1. Implement `Target` from `server/targets/types.ts`, like `server/targets/claude.ts` or `server/targets/opencode.ts`.
+2. Add its options under `targets` in `shared/settings.ts`.
+3. List it in `server/targets/index.ts`, and add it to `TARGETS` in `client/settings-screen.tsx`. The screen builds its section from that list.
+
+## Adding a model family
+
+Add an entry to `FAMILIES` in `shared/families.ts`: an ID, the heading it is listed under, a label, the publisher, and a `matches` test on the Vertex model ID. A partner family needs nothing else: its models are found through models.dev and the partner catalogs, and OpenCode runs them through `google-vertex`. A new publisher type needs its probe in `server/gcp.ts` and its provider mapping in each target that can run it.
+
+## Development
+
+Install the locked dependencies:
+
+```bash
+npm ci
+```
+
+Typecheck and run the tests, the same checks CI runs:
+
+```bash
+npm run typecheck
+npm test
+```
+
+Load a change into Paseo without restarting the daemon:
+
+```bash
+paseo plugin reload vertex-ai
+```
+
+Regenerate the listing images after a change to the settings screen. It renders the real screen with demo data in headless Chromium:
+
+```bash
+npm run screenshots
+```
+
+The first run needs Playwright's browser:
+
+```bash
+npx playwright install chromium-headless-shell
+```
+
+Read the plugin's output:
+
+```bash
+paseo plugin logs vertex-ai
+```
+
+## Releasing
+
+Releases are tag-driven, the same way as the Claude Auth Switch plugin: bump the version, move the changelog's **Unreleased** notes into a version section, push, then tag. The release workflow checks, packages and publishes it. The steps are in [docs/releasing.md](docs/releasing.md).
+
+## Layout
+
+| Path | Is |
+|---|---|
+| `index.server.ts` | Server entry: settings document, the three RPCs, the `agent.open.before` hook |
+| `server/gcp.ts` | Credentials, Model Garden catalogs, probes for Claude and Gemini |
+| `server/apply.ts` | Writes and removes the providers through `config.patch` |
+| `server/targets/` | One file per harness |
+| `index.client.tsx`, `client/settings-screen.tsx` | The settings screen, a sidebar row and a Command Center item that open it |
+| `shared/families.ts` | The model families Discover can look for |
+| `shared/` | Zod contracts for the settings and RPCs |
+| `OVERVIEW.md` | The plugin's listing page |
+| `CHANGELOG.md` | Release notes; each version section becomes a GitHub release |
+| `docs/releasing.md`, `tools/release.mjs` | The release steps, and the check the release workflow runs |
+| `docs/cookbook/` | Runbooks |
+| `.github/workflows/` | `checks.yml` on every push and pull request, `release.yml` on a `v*` tag |
+| `test.mjs`, `test-release.mjs` | Tests (`npm test`) |
+| `tools/preview/`, `tools/screenshots.mjs` | The browser preview behind `npm run screenshots` |
+| `assets/` | Icon and listing screenshots: `settings.png`, `discover.png`, `settings-compact.png` |
