@@ -1,7 +1,7 @@
 // The settings screen's text-field draft and how it becomes a settings document. Plain
 // functions, shared so they can be tested without React Native.
 
-import { REGION, type TargetKey, type VertexSettings } from "./settings";
+import { REGION, type TargetKey, type VertexSettings, vertexSettingsSchema } from "./settings";
 
 export const PROVIDER_ID = /^[a-z][a-z0-9-]*$/;
 /** Paseo's own provider IDs. A plugin provider with one of these would override the built-in. */
@@ -145,4 +145,20 @@ export function clashingIds(d: Draft): Set<string> {
     seen.set(id, (seen.get(id) ?? 0) + 1);
   }
   return new Set([...seen].filter(([, n]) => n > 1).map(([id]) => id));
+}
+
+/**
+ * The newest saved settings: the cached document if it is a complete, valid one, else the
+ * fallback. See freshSettings in client/settings-screen.tsx for why the cache is newer.
+ */
+export function newestSettings(
+  cached: unknown,
+  fallback: { values: VertexSettings; revision: string },
+): { values: VertexSettings; revision: string } {
+  const entry = cached as { revision?: unknown; values?: unknown } | undefined;
+  if (typeof entry?.revision === "string" && entry.values !== undefined) {
+    const parsed = vertexSettingsSchema.safeParse(entry.values);
+    if (parsed.success) return { values: parsed.data, revision: entry.revision };
+  }
+  return fallback;
 }

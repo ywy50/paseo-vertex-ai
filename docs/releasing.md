@@ -19,6 +19,12 @@ Releases follow the same tag-driven pattern as the Claude Auth Switch plugin. `p
    npm test
    ```
 
+   If Claude Code or OpenCode was upgraded since the last release, or the config the plugin writes for them changed, also run the routing check. It needs the plugin's settings saved with a project, and calls that project about 40 times with a one-word prompt:
+
+   ```bash
+   npm run check:routing
+   ```
+
 5. If the settings screen changed, regenerate the listing screenshots and commit them with the release:
 
    ```bash

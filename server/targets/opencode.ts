@@ -12,6 +12,7 @@
 // provider's static `env` did not reach the shared server.
 
 import { publisherOf } from "../../shared/families";
+import { anthropicBaseURL } from "../../shared/vertex";
 import type { VertexSettings } from "../../shared/settings";
 import { description, modelLabel, type Target } from "./types";
 
@@ -32,7 +33,26 @@ export function openCodeConfig(s: VertexSettings, models: string[]): Record<stri
   const provider: Record<string, { options: Record<string, string>; models: Record<string, { name: string }> }> = {};
   for (const id of models) {
     const key = PROVIDER[publisherOf(id) ?? "anthropic"];
-    provider[key] ??= { options: { project: s.project, location: s.region }, models: {} };
+    // google-vertex-anthropic also gets an explicit baseURL. OpenCode's loader for it otherwise
+    // builds one from GOOGLE_CLOUD_PROJECT (or GCLOUD_PROJECT, GCP_PROJECT) when the location in
+    // the daemon's environment is "us" or "eu", and that URL wins over the configured project: requests then go to
+    // the environment's project. Reproduced 2026-12-10 with OpenCode 1.19.5 ("Permission denied
+    // on resource project <env project>"); with the explicit baseURL they go to the configured one.
+    //
+    // google-vertex gets no baseURL: OpenCode builds partner-model URLs from a template of its
+    // own, which a baseURL would replace. It gets an empty apiKey instead. Without one, the
+    // Vertex SDK reads GOOGLE_VERTEX_API_KEY from the daemon's environment and switches Gemini to
+    // API-key ("Express") mode, whose URL names no project, so usage lands on the key's project.
+    // Reproduced 2026-12-10 with OpenCode 1.19.5 and a bogus key: Gemini failed with "API keys
+    // are not supported by this API"; with apiKey "" Gemini and a partner model both answered.
+    provider[key] ??= {
+      options: {
+        project: s.project,
+        location: s.region,
+        ...(key === "google-vertex-anthropic" ? { baseURL: anthropicBaseURL(s.project, s.region) } : { apiKey: "" }),
+      },
+      models: {},
+    };
     provider[key].models[openCodeModel(id)] = { name: modelLabel(s, id) };
   }
   // OpenCode's background model (titles, summaries) is pinned to a selected Vertex model, so it

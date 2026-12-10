@@ -22,6 +22,7 @@ import {
   normalizeRegion,
   PROJECT_ID,
   PROVIDER_ID,
+  newestSettings,
   refreshDraft,
   stillTouched,
   type TargetDraft,
@@ -30,6 +31,13 @@ import { REGION, type TargetKey, type VertexSettings, vertexSettings } from "../
 
 /** Text fields save this long after the last keystroke. */
 const AUTOSAVE_MS = 900;
+/**
+ * Where Paseo's useSettings caches this settings document in React Query. It is Paseo's
+ * internal key, not part of the plugin API: checked against Paseo 0.19.3, so re-check it when
+ * raising requirements.paseo. If it ever changes, the save queue falls back to the rendered
+ * snapshot, which is how it behaved before 0.1.2.
+ */
+const SETTINGS_QUERY_KEY = ["plugin-settings", vertexSettings.id] as const;
 
 /** The harnesses, in display order. The server's targets carry the same keys. */
 const TARGETS: { key: TargetKey; name: string; add: string; hint: string; runs(id: string): boolean }[] = [
@@ -381,6 +389,19 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
    * Every successful save then writes the providers into Paseo's config.
    */
   const applyNow = applying.mutate; // stable across renders, unlike the mutation object
+  /**
+   * The newest saved settings and revision. Paseo's useSettings keeps the document in the React
+   * Query cache under SETTINGS_QUERY_KEY and writes each save's result there, so
+   * the cache stays current after this screen unmounts, while the rendered snapshot (`latest`)
+   * stops updating. A save queued as the screen closes would otherwise use an old revision and
+   * conflict. Falls back to the snapshot if the cache entry is missing or does not parse.
+   */
+  const freshSettings = useCallback(
+    (values: VertexSettings, revision: string): { values: VertexSettings; revision: string } => {
+      return newestSettings(queryClient.getQueryData(SETTINGS_QUERY_KEY), { values, revision });
+    },
+    [queryClient],
+  );
   const queue = useRef<Promise<boolean>>(Promise.resolve(true));
   const commit = useCallback(
     (change?: (base: VertexSettings) => VertexSettings): Promise<boolean> => {
@@ -407,19 +428,20 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           for (let attempt = 0; attempt < 3; attempt++) {
             const s = latest.current;
             if (s.status !== "ready") return false;
+            const fresh = freshSettings(s.values, s.revision);
             const used = draftRef.current;
-            const base = used ? fromDraft(s.values, used) : s.values;
+            const base = used ? fromDraft(fresh.values, used) : fresh.values;
             const next = change ? change(base) : base;
-            if (JSON.stringify(next) === JSON.stringify(s.values)) {
+            if (JSON.stringify(next) === JSON.stringify(fresh.values)) {
               settle(used, next);
               setUnsaved(false);
               return true;
             }
-            if (await s.save(next, s.revision)) {
+            if (await s.save(next, fresh.revision)) {
               settle(used, next);
               setUnsaved(false);
               applyNow();
-              await wait(50); // let the new revision reach `latest` before the next save
+              await wait(50); // let useSettings write the new revision to its cache before the next save
               return true;
             }
             // A newer revision exists, ours or another device's: fetch it, then rebuild.
@@ -438,7 +460,7 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       queue.current = next.catch(() => false);
       return next;
     },
-    [applyNow],
+    [applyNow, freshSettings],
   );
 
   // Typing not yet saved when the screen closes is saved then; the save finishes after unmount.

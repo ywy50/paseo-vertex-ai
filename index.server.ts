@@ -91,8 +91,10 @@ export default function contribute(server: PluginServerContext) {
     return { ...result, targets: await targetStates(paseo, values, known) };
   });
 
-  // Launch-time settings for targets whose provider env cannot carry them (OpenCode). Only for
-  // a provider this plugin wrote: a user's own provider with the same ID is left alone.
+  // Launch-time variables each target needs (Target.launchEnv): OpenCode's inline config, which
+  // its provider env cannot carry, and for Claude Code the variables it reads before its
+  // settings apply. Only for a provider this plugin wrote: a user's own provider with the same
+  // ID is left alone.
   server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     const state = await settings.read();
     if (state.status !== "ready") return undefined;
@@ -101,11 +103,16 @@ export default function contribute(server: PluginServerContext) {
     if (!isManaged(entry)) return undefined;
     // An agent opens on one of the plugin's providers: if that entry was written by an older
     // version (or edited by hand), rewrite it in the background for the next launch. Not awaited,
-    // so an agent launch never waits on it.
-    void (async () => {
-      const known = await knownProviderIds(paseo);
-      if (known && (await needsApply(paseo, s, known))) await chainApply(paseo, s, known);
-    })().catch(() => undefined);
+    // so an agent launch never waits on it. Only with a project saved: an install that was never
+    // set up (a second copy under another ID, say) would otherwise plan "no project set" and
+    // remove the providers the configured copy wrote. Clearing the project on purpose removes
+    // them through the save, not here.
+    if (s.project) {
+      void (async () => {
+        const known = await knownProviderIds(paseo);
+        if (known && (await needsApply(paseo, s, known))) await chainApply(paseo, s, known);
+      })().catch(() => undefined);
+    }
     const target = TARGETS.find((t) => t.launchEnv && options(s, t).enabled && options(s, t).providerId === request.provider);
     if (!target?.launchEnv || !s.project) return undefined;
     // An ID two harnesses share belongs to neither; apply leaves it alone, and so does the hook.
@@ -114,11 +121,12 @@ export default function contribute(server: PluginServerContext) {
   });
 
   // Opening the settings screen asks for the status. If the providers in Paseo's config are not
-  // what this version would write (after an upgrade, for example), they are rewritten first.
+  // what this version would write (after an upgrade, for example), they are rewritten first;
+  // only with a project saved, for the same reason as in the launch hook.
   server.handle(statusRpc, async (_input, { paseo }) => {
     const values = await saved();
     const known = await knownProviderIds(paseo);
-    if (await needsApply(paseo, values, known)) await chainApply(paseo, values, known);
+    if (values.project && (await needsApply(paseo, values, known))) await chainApply(paseo, values, known);
     return { targets: await targetStates(paseo, values, known), lastApply, discovery: lastDiscovery };
   });
 

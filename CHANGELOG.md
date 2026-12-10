@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-10
+
+- Fix OpenCode (Vertex) sending Claude requests to another Google Cloud project when the Paseo daemon's environment sets `GOOGLE_CLOUD_LOCATION` to `us` or `eu`: OpenCode then built the request URL from `GOOGLE_CLOUD_PROJECT`. The plugin now sets the URL from the configured project.
+- Fix OpenCode (Vertex) billing Gemini requests to the project of an API key when `GOOGLE_VERTEX_API_KEY` is set in the daemon's environment.
+- Fix Claude (Vertex) agents leaving Vertex when another Claude Code provider (Bedrock, Foundry, the Cloud gateway and others), `ANTHROPIC_VERTEX_BASE_URL`, `ANTHROPIC_UNIX_SOCKET` or a host-managed provider marker is set in the daemon's environment or in your own Claude Code settings.
+- Fix Claude (Vertex) failing to authenticate when your own Claude Code settings skip Google authentication for a Vertex gateway.
+- Use the correct hosts for the `us` and `eu` multi-regions.
+- Fix typing being lost when the settings screen closes while another save is still running.
+- Fix a second copy of the plugin, installed under another ID and never set up, removing the providers the first copy wrote.
+- Add `npm run check:routing`, which runs both harnesses with hostile environment variables and settings and checks that every call stays on the configured project.
+
 ## [0.1.1] - 2026-12-10
 
 - Fix installing from GitHub or the registry: the build failed with "Could not resolve type dependency @getpaseo/client". A test now checks every import against what Paseo supplies to plugins.

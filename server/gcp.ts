@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import { MAAS_PUBLISHERS, maasEndpointModel, publisherOf } from "../shared/families";
-import { REGION } from "../shared/settings";
+import { vertexHost } from "../shared/vertex";
 import type { DiscoveredModel, ProbeKind } from "../shared/rpc";
 
 const SCOPE = "https://www.googleapis.com/auth/cloud-platform";
@@ -141,10 +141,9 @@ export function dropToken(): void {
   cached = null;
 }
 
+/** The API host for a location; see shared/vertex.ts. */
 export function host(region: string): string {
-  // The region is part of the hostname the bearer token is sent to; never let it be more.
-  if (!REGION.test(region)) throw new Error(`Not a Vertex region: ${JSON.stringify(region)}`);
-  return region === "global" ? "aiplatform.googleapis.com" : `${region}-aiplatform.googleapis.com`;
+  return vertexHost(region);
 }
 
 function errorMessage(body: unknown): string {

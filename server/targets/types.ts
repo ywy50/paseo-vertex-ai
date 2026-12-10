@@ -31,7 +31,8 @@ export interface Target {
   /**
    * Optional: environment variables added to each agent opened on this target's provider,
    * through the plugin's agent.open.before hook. For settings a provider's static `env`
-   * cannot deliver.
+   * cannot deliver, or that must be in place before the harness reads its own settings.
+   * They also reach the agent's shell, so keep them to what the harness needs.
    */
   launchEnv?(settings: VertexSettings, models: string[]): Record<string, string>;
   /** The agents.providers entry. Called only with at least one supported model selected. */

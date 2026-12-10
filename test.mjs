@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import contribute from "./index.server.ts";
 import { FAMILIES, familyOf, maasEndpointModel, modelOrder, publisherOf } from "./shared/families.ts";
 import { vertexSettingsSchema } from "./shared/settings.ts";
-import { claudeOptions, claudeSettingsLayer, claudeTarget } from "./server/targets/claude.ts";
+import { claudeOptions, claudeSettingsLayer, claudeTarget, CLEARED_AT_LAUNCH, OTHER_ROUTES } from "./server/targets/claude.ts";
 import { openCodeConfig, openCodeTarget, smallModelOf } from "./server/targets/opencode.ts";
 import { apply, isManaged, needsApply, targetStates } from "./server/apply.ts";
 import { LEGACY_MARKERS, MANAGED_MARKER } from "./server/targets/types.ts";
@@ -82,6 +82,20 @@ test("Claude Code gets Vertex mode, aliases for every family, and identity overr
   assert.equal(layer.env.CLAUDE_CODE_USE_VERTEX, "1");
   assert.equal(layer.env.ANTHROPIC_VERTEX_PROJECT_ID, "demo-project");
   assert.equal(layer.env.ANTHROPIC_DEFAULT_SONNET_MODEL, "claude-sonnet-5-5");
+  // Nothing in the environment or the user's settings can route the agent elsewhere: Claude Code
+  // checks other providers before Vertex and takes the Vertex host from ANTHROPIC_VERTEX_BASE_URL.
+  for (const name of OTHER_ROUTES) assert.equal(layer.env[name], "", `${name} is switched off`);
+  assert.equal(layer.env.ANTHROPIC_VERTEX_BASE_URL, "https://aiplatform.googleapis.com/v1");
+  assert.equal(claudeSettingsLayer(settings({ region: "eu", models }), models).env.ANTHROPIC_VERTEX_BASE_URL, "https://aiplatform.eu.rep.googleapis.com/v1");
+  assert.equal(claudeSettingsLayer(settings({ region: "us-east5", models }), models).env.ANTHROPIC_VERTEX_BASE_URL, "https://us-east5-aiplatform.googleapis.com/v1");
+  assert.equal(layer.env.CLAUDE_CODE_SKIP_VERTEX_AUTH, "", "Google's host needs Google's authentication");
+  // What Claude Code reads before settings apply is emptied at launch instead; nothing else is.
+  assert.deepEqual(claudeTarget.launchEnv(s, models), {
+    ANTHROPIC_UNIX_SOCKET: "",
+    CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "",
+    CLAUDE_CODE_HOST_AUTH_ENV_VAR: "",
+  });
+  assert.deepEqual(Object.keys(claudeTarget.launchEnv(s, models)), [...CLEARED_AT_LAUNCH]);
   assert.equal(layer.env.ANTHROPIC_DEFAULT_OPUS_MODEL, "claude-haiku-5-5", "a missing family falls back to the smallest selected");
   assert.deepEqual(layer.modelOverrides, { "claude-sonnet-5-5": "claude-sonnet-5-5", "claude-haiku-5-5": "claude-haiku-5-5" });
   const entry = claudeTarget.providerConfig(s, models);
@@ -244,7 +258,7 @@ test("apply leaves a shared provider ID alone, whatever each harness wants", asy
   assert.deepEqual(paseo.state.providers["opencode-vertex"], existing);
 });
 
-test("the launch hook adds the OpenCode config only for this plugin's provider", async () => {
+test("the launch hook adds its variables only for this plugin's providers", async () => {
   const hooks = {};
   let saved = settings({ models: ["gemini-4-argon"] });
   contribute({
@@ -267,6 +281,29 @@ test("the launch hook adds the OpenCode config only for this plugin's provider",
   const foreign = fakePaseo({ "opencode-vertex": { description: "the user's own" } });
   assert.equal(await hooks["agent.open.before"]({ request }, { paseo: foreign }), undefined);
   assert.equal(await hooks["agent.open.before"]({ request: { provider: "claude", env: {} } }, { paseo: managed }), undefined);
+  // Claude agents get the pre-settings variables emptied, and keep the rest of their launch environment.
+  const claudeOwned = fakePaseo({ "claude-vertex": { description: `${MANAGED_MARKER}. x` } });
+  const claudeOut = await hooks["agent.open.before"]({ request: { provider: "claude-vertex", env: { KEEP: "1" } } }, { paseo: claudeOwned });
+  assert.deepEqual(claudeOut.env, { KEEP: "1", ANTHROPIC_UNIX_SOCKET: "", CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "", CLAUDE_CODE_HOST_AUTH_ENV_VAR: "" });
+});
+
+test("an install with no project never rewrites or removes the providers another copy wrote", async () => {
+  // A second copy under another plugin ID shares the ownership marker but not the settings. Its
+  // heal must not plan "no project set" and remove what the configured copy wrote.
+  const { statusRpc } = await import("./shared/rpc.ts");
+  const hooks = {};
+  const handlers = new Map();
+  contribute({
+    registerSettings: () => ({ read: async () => ({ status: "ready", revision: "1", values: settings({ project: "" }) }), subscribe: () => () => {} }),
+    handle: (contract, handler) => handlers.set(contract, handler),
+    addHook: (name, handler) => { hooks[name] = handler; return () => {}; },
+  });
+  const entry = { extends: "claude", description: `${MANAGED_MARKER}. Vertex AI, project other-project, region global.` };
+  const paseo = fakePaseo({ "claude-vertex": entry, "opencode-vertex": { ...entry, extends: "opencode" } });
+  assert.equal(await hooks["agent.open.before"]({ request: { provider: "claude-vertex", env: {} } }, { paseo }), undefined);
+  await new Promise((resolve) => setTimeout(resolve, 20)); // the hook's heal runs in the background
+  await handlers.get(statusRpc)({}, { paseo });
+  assert.deepEqual(paseo.state.patches, [], "nothing written or removed");
 });
 
 test("probe results are classified", () => {
@@ -469,4 +506,45 @@ test("after a save, rejected or half-typed fields stay marked as edited", async 
   d.modelLabel = "vertex-{id}";
   d.targets.claude.label = "";
   assert.deepEqual(stillTouched(d, values), ["project", "claude.label"], "the saved label text is settled; the rest is not");
+});
+
+test("Vertex hosts follow Google's SDKs, multi-regions included", async () => {
+  const { vertexHost, anthropicBaseURL } = await import("./shared/vertex.ts");
+  assert.equal(vertexHost("global"), "aiplatform.googleapis.com");
+  assert.equal(vertexHost("us"), "aiplatform.us.rep.googleapis.com");
+  assert.equal(vertexHost("eu"), "aiplatform.eu.rep.googleapis.com");
+  assert.equal(vertexHost("us-east5"), "us-east5-aiplatform.googleapis.com");
+  assert.throws(() => vertexHost("evil.example/x?"));
+  assert.equal(anthropicBaseURL("demo-project", "eu"), "https://aiplatform.eu.rep.googleapis.com/v1/projects/demo-project/locations/eu/publishers/anthropic/models");
+});
+
+test("OpenCode's providers are pinned to the configured project, whatever the daemon's environment says", () => {
+  // OpenCode's loader otherwise builds the Claude URL from GOOGLE_CLOUD_PROJECT when
+  // GOOGLE_CLOUD_LOCATION is us or eu, and that URL wins over the configured project.
+  const s = settings({ project: "my-project", region: "global", models: ["claude-haiku-5-5", "gemini-4-argon"] });
+  const cfg = openCodeConfig(s, s.models);
+  assert.equal(cfg.provider["google-vertex-anthropic"].options.baseURL, "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/publishers/anthropic/models");
+  assert.equal(cfg.provider["google-vertex-anthropic"].options.apiKey, undefined);
+  // A baseURL here would replace OpenCode's partner-model URL template.
+  assert.equal(cfg.provider["google-vertex"].options.baseURL, undefined, "partner-model URLs come from OpenCode's own template");
+  // An empty key stops the SDK from reading GOOGLE_VERTEX_API_KEY and billing the key's project.
+  assert.equal(cfg.provider["google-vertex"].options.apiKey, "");
+  const us = openCodeConfig(settings({ project: "my-project", region: "us", models: ["claude-haiku-5-5"] }), ["claude-haiku-5-5"]);
+  assert.deepEqual(us.provider["google-vertex-anthropic"].options, {
+    project: "my-project",
+    location: "us",
+    baseURL: "https://aiplatform.us.rep.googleapis.com/v1/projects/my-project/locations/us/publishers/anthropic/models",
+  });
+});
+
+test("the save queue uses the newest cached settings, falling back to the screen's copy", async () => {
+  const { newestSettings } = await import("./shared/draft.ts");
+  const fallback = { values: settings({ project: "old-project" }), revision: "r1" };
+  const cached = { status: "ready", revision: "r2", values: { project: "new-project" } };
+  const out = newestSettings(cached, fallback);
+  assert.equal(out.revision, "r2");
+  assert.equal(out.values.project, "new-project");
+  assert.equal(out.values.region, "global", "defaults filled in");
+  assert.equal(newestSettings(undefined, fallback), fallback);
+  assert.equal(newestSettings({ revision: "r3", values: { families: "not an array" } }, fallback), fallback);
 });

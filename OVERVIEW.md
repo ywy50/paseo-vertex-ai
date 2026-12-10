@@ -29,7 +29,9 @@ Every change saves itself: switches at once, text fields a moment after you stop
 
 The plugin talks to Google: the OAuth token endpoint, to turn your credentials into an access token, and the Vertex AI API, for the catalogs and the test requests. When a partner family is switched on, it also downloads the public model list from models.dev, because Google's catalog misses some partner models. That request carries nothing about you or your project. Agents send their prompts to Vertex AI through Claude Code or OpenCode. Usage is billed to your project.
 
-The plugin changes Paseo's configuration only for the providers it owns. It finds them by their description, so it never edits or removes another provider. For OpenCode agents it adds the Vertex config to the agent's launch environment.
+The plugin changes Paseo's configuration only for the providers it owns. It finds them by their description, so it never edits or removes another provider. It adds to an agent's launch environment only what the harness needs: the Vertex config for OpenCode agents, and three empty routing variables for Claude Code agents.
+
+Agents stay on your project when something else on the machine points elsewhere: another Claude Code provider switched on in the environment or in your own Claude Code settings, a Vertex address or project in the environment, or a Vertex API key in `GOOGLE_VERTEX_API_KEY`. Settings an administrator enforces for Claude Code still take precedence.
 
 ## Limits
 

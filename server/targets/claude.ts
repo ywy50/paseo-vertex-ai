@@ -16,9 +16,42 @@
 // extraArgs.settings it failed with a Google Cloud authentication error (layer applied).
 
 import type { VertexSettings } from "../../shared/settings";
+import { vertexApiBase } from "../../shared/vertex";
 import { description, modelLabel, type Target } from "./types";
 
 const FAMILIES = ["opus", "sonnet", "haiku"] as const;
+
+/**
+ * Variables that send Claude Code's requests somewhere other than Vertex, each set to "" (off)
+ * in the layer. Claude Code checks the other providers before CLAUDE_CODE_USE_VERTEX, so one of
+ * them set to 1 in the daemon's environment or in the user's settings took the agent off Vertex,
+ * and ANTHROPIC_UNIX_SOCKET (also in CLEARED_AT_LAUNCH) when it comes from settings. Verified 2026-12-10 with
+ * Claude Code 2.1.341: with each set in the environment and the layer without this list, BEDROCK,
+ * MANTLE, ANTHROPIC_AWS, ANTHROPIC_GOOGLE_CLOUD and FOUNDRY failed with their own provider's
+ * error, GATEWAY answered through ANTHROPIC_BASE_URL (provider "gateway"), and the socket never
+ * answered. tools/check-routing.mjs repeats that check; re-run it when Claude Code changes.
+ */
+/**
+ * Variables Claude Code reads from its starting environment, before any settings apply, each
+ * emptied in the agent's launch environment through the plugin's hook (Target.launchEnv). A
+ * value in the layer cannot reach them. ANTHROPIC_UNIX_SOCKET sends every request through a local
+ * socket. CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST and CLAUDE_CODE_HOST_AUTH_ENV_VAR tell Claude Code
+ * that its host manages provider routing, so it ignores settings-sourced provider configuration,
+ * the whole layer included. Verified 2026-12-10 with Claude Code 2.1.341: with either marker set
+ * the call answered from the first-party provider despite the layer; emptied, it stayed on Vertex.
+ * The agent's shell inherits the empty values, which only keeps a nested claude off them too.
+ */
+export const CLEARED_AT_LAUNCH = ["ANTHROPIC_UNIX_SOCKET", "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "CLAUDE_CODE_HOST_AUTH_ENV_VAR"] as const;
+
+export const OTHER_ROUTES = [
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_MANTLE",
+  "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+  "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+  "CLAUDE_CODE_USE_FOUNDRY",
+  "CLAUDE_CODE_USE_GATEWAY",
+  "ANTHROPIC_UNIX_SOCKET",
+] as const;
 
 /** Newest selected model of a family, by Vertex ID order (claude-sonnet-5-5 > claude-sonnet-5). */
 function newestOf(models: string[], family: string): string | undefined {
@@ -45,9 +78,18 @@ function aliases(models: string[]): Record<string, string> {
 
 export function claudeSettingsLayer(settings: VertexSettings, models: string[]): Record<string, unknown> {
   const env = {
+    ...Object.fromEntries(OTHER_ROUTES.map((name) => [name, ""])),
     CLAUDE_CODE_USE_VERTEX: "1",
     ANTHROPIC_VERTEX_PROJECT_ID: settings.project,
     CLOUD_ML_REGION: settings.region,
+    // Claude Code takes the Vertex host from ANTHROPIC_VERTEX_BASE_URL when it is set, so one in
+    // the environment or the user's settings sent the requests to that host (verified with a
+    // dead port: no answer). Pinned to the URL the SDK builds by default for this region.
+    ANTHROPIC_VERTEX_BASE_URL: vertexApiBase(settings.region),
+    // A Vertex gateway setup in the user's settings pairs its own base URL with this switch. With
+    // the host pinned to Google, skipped authentication would fail every call (verified: "Google
+    // Cloud credentials expired or invalid"), so the layer turns it off.
+    CLAUDE_CODE_SKIP_VERTEX_AUTH: "",
     ...aliases(models),
   };
   // Identity overrides neutralise a user-level modelOverrides entry for the same ID, such as
@@ -89,6 +131,7 @@ export const claudeTarget: Target = {
   base: "claude",
   // Claude Code speaks only Anthropic's API, so Gemini models are not offered here.
   supports: (id) => id.startsWith("claude-"),
+  launchEnv: () => Object.fromEntries(CLEARED_AT_LAUNCH.map((name) => [name, ""])),
   providerConfig(s, models, baseOptions) {
     const t = s.targets.claude;
     return {

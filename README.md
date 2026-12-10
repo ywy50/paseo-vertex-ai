@@ -15,7 +15,7 @@ Plugins must be enabled on the daemon first: **Settings → Plugins → Enable p
 Install a released version from GitHub. Replace the tag with the release you want:
 
 ```bash
-paseo plugin install github:ywy50/paseo-vertex-ai --ref v0.1.1
+paseo plugin install github:ywy50/paseo-vertex-ai --ref v0.1.2
 ```
 
 Or, to work on the plugin, install it from a checkout:
@@ -101,10 +101,24 @@ A settings layer sits above the user's settings, so it wins. It travels as the p
 |---|---|---|
 | `env.CLAUDE_CODE_USE_VERTEX` | `1` | Claude Code's own Vertex mode |
 | `env.ANTHROPIC_VERTEX_PROJECT_ID`, `env.CLOUD_ML_REGION` | the project and region | Where the calls go |
+| `env.ANTHROPIC_VERTEX_BASE_URL` | the Vertex API root for the region, such as `https://aiplatform.googleapis.com/v1` | Claude Code sends its calls to this host whenever the variable is set. Pinned, so a value in the daemon's environment or the user's settings cannot send them elsewhere |
+| `env.CLAUDE_CODE_USE_BEDROCK`, `_MANTLE`, `_ANTHROPIC_AWS`, `_ANTHROPIC_GOOGLE_CLOUD`, `_FOUNDRY`, `_GATEWAY` | empty, which means off | Claude Code checks these providers before Vertex, so any of them switched on elsewhere would take the agent off Vertex |
+| `env.ANTHROPIC_UNIX_SOCKET` | empty | Covers a socket set in the user's settings; one in the environment is emptied at launch, see below |
+| `env.CLAUDE_CODE_SKIP_VERTEX_AUTH` | empty | A Vertex gateway setup in the user's settings skips Google authentication; with the host pinned to Google every call would fail |
 | `env.ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL` | the newest selected model of each family | Claude Code resolves these aliases internally, for example for its background Haiku calls. A family with no selected model falls back to the smallest selected model |
 | `modelOverrides` | each model mapped to itself | Neutralises a user-level override for the same ID, such as one that maps it to a gateway's model name |
 
 The rest of the user's Claude Code settings, such as permissions, hooks, skills and the status line, stay in effect.
+
+Three variables are read from Claude Code's starting environment, before any settings apply, so no layer can reach them:
+
+| Variable | What it does when set |
+|---|---|
+| `ANTHROPIC_UNIX_SOCKET` | Sends every request through a local socket |
+| `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` | Tells Claude Code its host manages provider routing, so it ignores the whole layer; the call then goes to the first-party provider |
+| `CLAUDE_CODE_HOST_AUTH_ENV_VAR` | The same, through the host's authentication |
+
+The plugin's `agent.open.before` hook sets these three to empty values in each Claude (Vertex) agent's launch environment, on top of the daemon's own. They are the only variables the plugin adds to a Claude agent.
 
 ### Subagents
 
@@ -120,8 +134,14 @@ The OpenCode provider extends `opencode` and lists models by OpenCode's IDs: `go
 ```json
 {
   "provider": {
-    "google-vertex-anthropic": { "options": { "project": "my-project", "location": "global" }, "models": { "claude-sonnet-5-5@default": { "name": "vertex-claude-sonnet-5-5" } } },
-    "google-vertex": { "options": { "project": "my-project", "location": "global" }, "models": { "gemini-4-argon": { "name": "vertex-gemini-4-argon" } } }
+    "google-vertex-anthropic": {
+      "options": { "project": "my-project", "location": "global", "baseURL": "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/publishers/anthropic/models" },
+      "models": { "claude-sonnet-5-5@default": { "name": "vertex-claude-sonnet-5-5" } }
+    },
+    "google-vertex": {
+      "options": { "project": "my-project", "location": "global", "apiKey": "" },
+      "models": { "gemini-4-argon": { "name": "vertex-gemini-4-argon" } }
+    }
   },
   "small_model": "google-vertex-anthropic/claude-sonnet-5-5@default"
 }
@@ -129,7 +149,28 @@ The OpenCode provider extends `opencode` and lists models by OpenCode's IDs: `go
 
 OpenCode merges that over the user's own config files, so the provider works with or without an `opencode.jsonc`.
 
-That variable is the only one the plugin adds; nothing else reaches the agent's shell, so the user's own `gcloud` and Google SDK calls are unaffected. It cannot sit in the provider's `env`. Paseo runs OpenCode agents on one shared OpenCode server, and a provider's static `env` did not reach it. Instead, the plugin's `agent.open.before` hook adds the variable to each agent opened on `opencode-vertex`. Paseo gives a session whose launch environment has extra variables a dedicated OpenCode server started with that environment, and merges its own OpenCode plugin into the `OPENCODE_CONFIG_CONTENT` it finds there.
+Two options keep the calls on the configured project, whatever the daemon's environment says:
+
+- `google-vertex-anthropic` gets an explicit `baseURL` built from the configured project and region. Without it, OpenCode's loader builds one from `GOOGLE_CLOUD_PROJECT` (or `GCLOUD_PROJECT`, `GCP_PROJECT`) whenever the environment sets the location to `us` or `eu`, and that URL wins over the configured project.
+- `google-vertex` gets an empty `apiKey`. Without it, the Vertex SDK reads `GOOGLE_VERTEX_API_KEY` and switches Gemini to API-key ("Express") mode, whose URL names no project, so usage lands on the key's project. It gets no `baseURL`, because OpenCode builds partner-model URLs from a template of its own, which a `baseURL` would replace.
+
+`OPENCODE_CONFIG_CONTENT` is the only variable the plugin adds to an OpenCode agent; nothing else reaches the agent's shell, so the user's own `gcloud` and Google SDK calls are unaffected. It cannot sit in the provider's `env`. Paseo runs OpenCode agents on one shared OpenCode server, and a provider's static `env` did not reach it. Instead, the plugin's `agent.open.before` hook adds the variable to each agent opened on `opencode-vertex`. Paseo gives a session whose launch environment has extra variables a dedicated OpenCode server started with that environment, and merges its own OpenCode plugin into the `OPENCODE_CONFIG_CONTENT` it finds there.
+
+### What the environment cannot change
+
+`npm run check:routing` runs the real harness binaries with the config this checkout writes and expects every call to answer from the configured project. It sets each variable below on its own, then all of them together, and for Claude Code also puts all of them in the user's own settings file. It reads the project and models from the plugin's saved settings and makes about 40 one-word calls. With `--controls` it repeats every case without the plugin's pins, which shows which variables take effect in the installed versions.
+
+| Harness | Variables it sets to hostile values |
+|---|---|
+| Claude Code | the provider switches, `ANTHROPIC_UNIX_SOCKET`, `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`, `CLAUDE_CODE_HOST_AUTH_ENV_VAR`, `CLAUDE_CODE_SKIP_VERTEX_AUTH`, `ANTHROPIC_VERTEX_BASE_URL`, `ANTHROPIC_VERTEX_PROJECT_ID`, `CLOUD_ML_REGION`, `GOOGLE_CLOUD_QUOTA_PROJECT` |
+| OpenCode | `GOOGLE_CLOUD_PROJECT` with `GOOGLE_CLOUD_LOCATION`, `GOOGLE_VERTEX_PROJECT` with `GOOGLE_VERTEX_LOCATION`, `GCLOUD_PROJECT`, `GCP_PROJECT`, `VERTEX_LOCATION`, `GOOGLE_VERTEX_API_KEY`, `GOOGLE_CLOUD_QUOTA_PROJECT` |
+
+What still applies:
+
+- Claude Code's managed settings, which an administrator enforces on the machine, rank above the plugin's layer.
+- Claude Code's per-model region variables, such as `VERTEX_REGION_CLAUDE_5_5_SONNET`, are not pinned: their names change between Claude Code versions. With the host pinned, such a variable changes only the location in the request for that one model. On the global host that request fails (HTTP 501); the project stays the configured one.
+- The calls go to Google's public Vertex hosts. A Private Service Connect endpoint set in `ANTHROPIC_VERTEX_BASE_URL` is replaced.
+- A network proxy (`HTTPS_PROXY` and the like) still carries the calls; they keep their destination.
 
 ### Discovery
 
