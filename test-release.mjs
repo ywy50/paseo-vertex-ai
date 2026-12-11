@@ -14,3 +14,16 @@ test("release rejects mismatched versions, non-release tags, and missing or empt
   assert.throws(() => releaseNotes("v1.1.0", pkg, lock, "## [Unreleased]\n"), /nonempty/);
   assert.throws(() => releaseNotes("v1.1.0", pkg, lock, "## [1.1.0] - 2026-11-13\n\n## [1.0.0] - earlier\nold"), /nonempty/);
 });
+
+import { existsSync, readFileSync } from "node:fs";
+test("the README installs the current version", () => {
+  const { version } = JSON.parse(readFileSync("package.json", "utf8"));
+  assert.match(readFileSync("README.md", "utf8"), new RegExp(`--ref v${version.replaceAll(".", "\\.")}\\b`));
+});
+test("the listing page has no install commands, which the registry rejects", () => {
+  assert.doesNotMatch(readFileSync("OVERVIEW.md", "utf8"), /paseo plugin (add|install)|npm (install|i)\b/);
+});
+test("the manifest's icon and media exist", () => {
+  const manifest = JSON.parse(readFileSync("paseo-plugin.json", "utf8"));
+  for (const file of [manifest.icon, ...(manifest.media ?? [])]) assert.ok(existsSync(file), file);
+});

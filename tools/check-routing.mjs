@@ -4,8 +4,9 @@
 // It runs the real harness binaries (the commands set in the plugin's settings) with the config
 // this checkout writes, once with each hostile variable, once with all of them, and for Claude
 // Code once with all of them in the user's own settings file. Every call must answer from Vertex.
-// Each call is one tiny prompt billed to the configured project. Run it whenever Claude Code or
-// OpenCode was upgraded, and before a release: npm run check:routing
+// Each call is one tiny prompt billed to the configured project. Run it before a release when
+// Claude Code or OpenCode was upgraded, or the config the plugin writes changed:
+// npm run check:routing
 //
 // With --controls it also runs every case without the plugin's pins. A variable that "bites"
 // there is one the pins must stop; one that is "ignored" has no effect in the installed version,

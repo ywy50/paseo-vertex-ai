@@ -23,7 +23,7 @@ Choose Vertex AI in the sidebar. Enter the project ID and region, switch on the 
 - **Claude Code and OpenCode.** Turn each provider on or off, and set its ID, its label, and the command.
 - **Name in Paseo's model picker.** How each model is named when you choose a model for an agent. The default is `vertex-` followed by the model ID, which stays readable when the picker shortens long names.
 
-Every change saves itself: switches at once, text fields a moment after you stop typing. An empty or invalid entry is not saved, so a half-typed value never reaches Paseo. Each save writes the providers into Paseo's configuration at once. No restart is needed. Turning a provider off, or deselecting every model it can run, removes it.
+Every change saves itself: switches at once, most text fields a moment after you stop typing. The project and region take effect when you press Use or Discover, or leave the screen, so a pause while typing a project ID never points the providers at another project. An empty or invalid entry is not saved, and the field says why. Each save writes the providers into Paseo's configuration at once. No restart is needed. Turning a provider off, or deselecting every model it can run, removes it.
 
 ## Data and permissions
 
@@ -38,4 +38,6 @@ Agents stay on your project when something else on the machine points elsewhere:
 - Claude Code runs only the Claude models. Gemini and partner models are offered through OpenCode.
 - Subagents that Claude Code starts inside an agent stay on Vertex, whichever model they ask for. OpenCode's built-in subagents use the agent's Vertex model; an agent definition in your own OpenCode config that names another provider's model goes to that provider. Child agents started through Paseo's own tools choose their provider themselves.
 - The context window of each model is the harness's own value for that model. The plugin does not set it.
+- A per-agent settings override (`providerOptions.settings`) on a Claude model without fast mode replaces the plugin's Vertex settings for that agent.
+- Partner models in the `us` and `eu` locations are untested.
 - Requires Paseo 0.19.3 or later. Tested on macOS.

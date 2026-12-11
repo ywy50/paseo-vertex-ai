@@ -7,8 +7,9 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { VertexSettings } from "../shared/settings";
 import { TARGETS } from "./targets";
-import { BUILT_IN_PROVIDER_IDS } from "../shared/draft";
-import { OWNERSHIP_MARKERS, modelsFor, options } from "./targets/types";
+import { BUILT_IN_PROVIDER_IDS, PROJECT_ID } from "../shared/draft";
+import type { TargetState } from "../shared/rpc";
+import { LEGACY_MARKERS, OWNERSHIP_MARKERS, modelsFor, options } from "./targets/types";
 
 type ProviderEntry = Record<string, unknown>;
 /**
@@ -18,16 +19,27 @@ type ProviderEntry = Record<string, unknown>;
  */
 type PaseoApi = PluginHandlerContext["paseo"];
 
-export interface TargetState {
-  target: string;
-  label: string;
-  providerId: string;
-  enabled: boolean;
-  /** Paseo's config has this plugin's provider under the target's ID. */
-  present: boolean;
-  /** The ID is taken by a provider this plugin did not write. */
-  foreign: boolean;
-  models: string[];
+/**
+ * Which providers the plugin wrote under an ID no longer in use may be removed: "all" (the
+ * Apply button), or only the listed IDs (a save names the IDs it replaced; the automatic
+ * rewrites name none). Entries with a legacy marker are always removed: they come from the
+ * plugin's earlier name and nothing else writes them. A broader sweep would let a second install
+ * of the plugin, with its own provider IDs, remove this one's providers and the other way round.
+ */
+export type Sweep = "all" | readonly string[];
+
+/**
+ * The top-level keys of a provider entry this plugin owns. Every other key is kept as it is:
+ * Paseo's own app writes some into the entry (enabled, paseoTools, additionalModels,
+ * shownModels in Paseo 0.19.3, and its schema allows more). The plugin never writes `env`, so an
+ * `env` block there was added by hand and is dropped: it could hand the harness routing
+ * variables the layer cannot override.
+ */
+const PLUGIN_KEYS = ["extends", "label", "description", "command", "options", "models", "env"];
+
+/** A project the providers may be written for. Older versions saved any non-empty text. */
+export function hasProject(settings: VertexSettings): boolean {
+  return PROJECT_ID.test(settings.project);
 }
 
 /**
@@ -49,15 +61,20 @@ export function isManaged(entry: unknown): boolean {
  * after each provider has reported whether it is available, which a slow provider can delay.
  */
 export async function knownProviderIds(paseo: PaseoApi, timeoutMs = 3_000): Promise<Set<string> | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const result = await Promise.race([
       paseo.providers.listAvailable(),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
     ]);
     if (!result || result.error) return null;
     return new Set(result.providers.map((p) => p.provider));
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -75,9 +92,20 @@ function takenIds(current: Record<string, ProviderEntry>, known: Set<string> | n
   return taken;
 }
 
-export async function providerEntries(paseo: PaseoApi): Promise<Record<string, ProviderEntry>> {
+interface ConfigView {
+  providers: Record<string, ProviderEntry>;
+  /** Paseo removes entries naming a removed provider from here; see apply. */
+  metadataGeneration: unknown;
+}
+
+async function readConfig(paseo: PaseoApi): Promise<ConfigView> {
   const { config } = await paseo.config.get();
-  return ((config as { providers?: Record<string, ProviderEntry> }).providers ?? {}) as Record<string, ProviderEntry>;
+  const c = config as { providers?: Record<string, ProviderEntry>; metadataGeneration?: unknown };
+  return { providers: c.providers ?? {}, metadataGeneration: c.metadataGeneration };
+}
+
+export async function providerEntries(paseo: PaseoApi): Promise<Record<string, ProviderEntry>> {
+  return (await readConfig(paseo)).providers;
 }
 
 export async function targetStates(
@@ -117,6 +145,7 @@ function plan(
   current: Record<string, ProviderEntry>,
   taken: Set<string>,
   knownOk: boolean,
+  sweep: Sweep,
 ): Plan {
   const notes: string[] = [];
   const patch: Record<string, ProviderEntry> = {};
@@ -143,8 +172,8 @@ function plan(
     }
     const why = !o.enabled
       ? "turned off"
-      : !settings.project
-        ? "no project set"
+      : !hasProject(settings)
+        ? "no valid project set"
         : models.length === 0
           ? "no model it can run is selected"
           : "";
@@ -166,13 +195,15 @@ function plan(
     // The base provider's options (the user's own for claude or opencode) carry over: a
     // provider entry with its own options no longer inherits them.
     const baseOptions = current[t.base]?.options as Record<string, unknown> | undefined;
-    const entry = t.providerConfig(settings, models, baseOptions);
+    const kept = existing ? Object.fromEntries(Object.entries(existing).filter(([k]) => !PLUGIN_KEYS.includes(k))) : {};
+    const entry = { ...kept, ...t.providerConfig(settings, models, baseOptions) };
     if (!existing || stableJson(existing) !== stableJson(entry)) patch[o.providerId] = entry;
     notes.push(`${t.name}: provider "${o.providerId}" (${o.label}) with ${models.join(", ")}.`);
   }
 
   for (const [id, entry] of Object.entries(current)) {
-    if (!owned.has(id) && isManaged(entry)) {
+    const swept = sweep === "all" || sweep.includes(id) || isLegacy(entry);
+    if (!owned.has(id) && isManaged(entry) && swept) {
       remove.add(id);
       notes.push(`Removing "${id}", written earlier by this plugin under an ID no longer in use.`);
     }
@@ -180,33 +211,85 @@ function plan(
   return { patch, remove, notes };
 }
 
+function isLegacy(entry: ProviderEntry): boolean {
+  const description = entry.description;
+  return typeof description === "string" && LEGACY_MARKERS.some((m) => description === m || description.startsWith(`${m}. `));
+}
+
+/**
+ * Whether writing `wanted` over `existing` would leave keys behind. Paseo merges a provider
+ * patch into the existing entry (nested objects key by key, arrays replaced; verified on Paseo
+ * 0.19.3), so a key the new entry no longer has, a base option the user removed or an `env`
+ * block added by hand, would otherwise stay for good. A null value is stored as null, and in
+ * extraArgs a null means a flag without a value, so null cannot remove a key either.
+ */
+function lingers(existing: unknown, wanted: unknown): boolean {
+  const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+  if (!isObject(existing) || !isObject(wanted)) return false;
+  return Object.keys(existing).some((k) => !(k in wanted) || lingers(existing[k], wanted[k]));
+}
+
 /**
  * Whether Paseo's config differs from what the plugin would write now: an upgrade changed the
  * provider format, the user's base options changed, or the config was edited by hand.
  */
-export async function needsApply(paseo: PaseoApi, settings: VertexSettings, known?: Set<string> | null): Promise<boolean> {
+export async function needsApply(
+  paseo: PaseoApi,
+  settings: VertexSettings,
+  known?: Set<string> | null,
+  sweep: Sweep = [],
+): Promise<boolean> {
   const current = await providerEntries(paseo);
   const knownIds = known === undefined ? await knownProviderIds(paseo) : known;
-  const p = plan(settings, current, takenIds(current, knownIds), knownIds !== null);
+  const p = plan(settings, current, takenIds(current, knownIds), knownIds !== null, sweep);
   return Object.keys(p.patch).length > 0 || p.remove.size > 0;
 }
+
+type ConfigPatch = Parameters<PaseoApi["config"]["patch"]>[0];
 
 export async function apply(
   paseo: PaseoApi,
   settings: VertexSettings,
   known?: Set<string> | null,
+  sweep: Sweep = "all",
 ): Promise<{ ok: boolean; notes: string[] }> {
-  const current = await providerEntries(paseo);
+  const config = await readConfig(paseo);
+  const current = config.providers;
   const knownIds = known === undefined ? await knownProviderIds(paseo) : known;
-  const { patch, remove, notes } = plan(settings, current, takenIds(current, knownIds), knownIds !== null);
+  const { patch, remove, notes } = plan(settings, current, takenIds(current, knownIds), knownIds !== null, sweep);
   if (Object.keys(patch).length === 0 && remove.size === 0) return { ok: true, notes };
+  // An entry that would keep stale keys is removed first, then written whole. Removing a
+  // provider also drops metadataGeneration entries that name it, so that block is put back.
+  const rewrite = Object.keys(patch).filter((id) => lingers(current[id], patch[id]));
+  let restore = false;
+  try {
+    if (rewrite.length) {
+      await paseo.config.patch({ removeProviders: rewrite } as ConfigPatch);
+      restore =
+        config.metadataGeneration !== undefined &&
+        JSON.stringify((await readConfig(paseo)).metadataGeneration) !== JSON.stringify(config.metadataGeneration);
+    }
+  } catch (e) {
+    notes.push(`Paseo refused the config change: ${e instanceof Error ? e.message : String(e)}`);
+    return { ok: false, notes };
+  }
   try {
     await paseo.config.patch({
       ...(Object.keys(patch).length ? { providers: patch } : {}),
       ...(remove.size ? { removeProviders: [...remove] } : {}),
-    } as Parameters<PaseoApi["config"]["patch"]>[0]);
+      ...(restore ? { metadataGeneration: config.metadataGeneration } : {}),
+    } as ConfigPatch);
   } catch (e) {
     notes.push(`Paseo refused the config change: ${e instanceof Error ? e.message : String(e)}`);
+    // Put back what the first step removed, so a refused rewrite never loses a provider.
+    if (rewrite.length) {
+      await paseo.config
+        .patch({
+          providers: Object.fromEntries(rewrite.map((id) => [id, current[id]])),
+          ...(restore ? { metadataGeneration: config.metadataGeneration } : {}),
+        } as ConfigPatch)
+        .catch(() => notes.push(`Could not restore ${rewrite.join(", ")}; press Apply to write them again.`));
+    }
     return { ok: false, notes };
   }
   // The daemon validates and may drop fields it does not support; check what it kept.

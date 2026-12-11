@@ -22,16 +22,6 @@ import { description, modelLabel, type Target } from "./types";
 const FAMILIES = ["opus", "sonnet", "haiku"] as const;
 
 /**
- * Variables that send Claude Code's requests somewhere other than Vertex, each set to "" (off)
- * in the layer. Claude Code checks the other providers before CLAUDE_CODE_USE_VERTEX, so one of
- * them set to 1 in the daemon's environment or in the user's settings took the agent off Vertex,
- * and ANTHROPIC_UNIX_SOCKET (also in CLEARED_AT_LAUNCH) when it comes from settings. Verified 2026-12-10 with
- * Claude Code 2.1.341: with each set in the environment and the layer without this list, BEDROCK,
- * MANTLE, ANTHROPIC_AWS, ANTHROPIC_GOOGLE_CLOUD and FOUNDRY failed with their own provider's
- * error, GATEWAY answered through ANTHROPIC_BASE_URL (provider "gateway"), and the socket never
- * answered. tools/check-routing.mjs repeats that check; re-run it when Claude Code changes.
- */
-/**
  * Variables Claude Code reads from its starting environment, before any settings apply, each
  * emptied in the agent's launch environment through the plugin's hook (Target.launchEnv). A
  * value in the layer cannot reach them. ANTHROPIC_UNIX_SOCKET sends every request through a local
@@ -43,6 +33,16 @@ const FAMILIES = ["opus", "sonnet", "haiku"] as const;
  */
 export const CLEARED_AT_LAUNCH = ["ANTHROPIC_UNIX_SOCKET", "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "CLAUDE_CODE_HOST_AUTH_ENV_VAR"] as const;
 
+/**
+ * Variables that send Claude Code's requests somewhere other than Vertex, each set to "" (off)
+ * in the layer. Claude Code checks the other providers before CLAUDE_CODE_USE_VERTEX, so one of
+ * them set to 1 in the daemon's environment or in the user's settings took the agent off Vertex,
+ * and ANTHROPIC_UNIX_SOCKET (also in CLEARED_AT_LAUNCH) when it comes from settings. Verified
+ * 2026-12-10 with Claude Code 2.1.341: with each set in the environment and the layer without this list, BEDROCK,
+ * MANTLE, ANTHROPIC_AWS, ANTHROPIC_GOOGLE_CLOUD and FOUNDRY failed with their own provider's
+ * error, GATEWAY answered through ANTHROPIC_BASE_URL (provider "gateway"), and the socket never
+ * answered. tools/check-routing.mjs repeats that check; re-run it when Claude Code changes.
+ */
 export const OTHER_ROUTES = [
   "CLAUDE_CODE_USE_BEDROCK",
   "CLAUDE_CODE_USE_MANTLE",

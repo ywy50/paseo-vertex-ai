@@ -1,4 +1,5 @@
-// Google credentials, the Anthropic catalog in Model Garden, and a real call to each model.
+// Google credentials, the Model Garden catalogs (Anthropic, Google and partner publishers, plus
+// models.dev for partner IDs the catalogs miss), and a real call to each model.
 //
 // Credentials are Application Default Credentials, the same ones Claude Code's Vertex mode
 // uses, so a model that answers here also answers there. The plugin reads the ADC file
@@ -33,15 +34,26 @@ function adcPath(): string {
 }
 
 async function postForm(url: string, form: Record<string, string>): Promise<{ access_token: string; expires_in?: number }> {
+  // The timeout covers the body too: a response whose headers arrive but whose body stalls would
+  // otherwise hold the shared token refresh, and every sign-in after it, until a plugin reload.
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TOKEN_TIMEOUT_MS);
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams(form).toString(),
-    signal: controller.signal,
-  }).finally(() => clearTimeout(timer));
-  const body = (await res.json().catch(() => ({}))) as { access_token?: string; expires_in?: number; error_description?: string; error?: string };
+  let res: Response;
+  let body: { access_token?: string; expires_in?: number; error_description?: string; error?: string };
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams(form).toString(),
+      signal: controller.signal,
+    });
+    body = (await res.json().catch(() => {
+      if (controller.signal.aborted) throw new Error("Google did not finish answering the sign-in request in time");
+      return {};
+    })) as typeof body;
+  } finally {
+    clearTimeout(timer);
+  }
   if (!res.ok || !body.access_token) {
     throw new Error(`token exchange failed (HTTP ${res.status}): ${body.error_description || body.error || "no detail"}`);
   }
@@ -72,11 +84,17 @@ async function credentialsKey(): Promise<string> {
 
 async function fromAdcFile(key: string): Promise<AccessToken | null> {
   const path = adcPath();
+  let text: string;
+  try {
+    text = await readFile(path, "utf8");
+  } catch {
+    return null; // no file: gcloud may still know other credentials
+  }
   let creds: Record<string, string>;
   try {
-    creds = JSON.parse(await readFile(path, "utf8"));
+    creds = JSON.parse(text);
   } catch {
-    return null;
+    throw new Error(`The Application Default Credentials file ${path} is not valid JSON. Run gcloud auth application-default login again.`);
   }
   if (creds.type === "authorized_user") {
     const r = await postForm(TOKEN_URL, {
@@ -244,8 +262,13 @@ export async function listPartnerModels(
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), budget(6_000));
-    const res = await fetch("https://models.dev/api.json", { signal: controller.signal }).finally(() => clearTimeout(timer));
-    const catalog = (await res.json()) as Record<string, { models?: Record<string, { tool_call?: boolean }> }>;
+    let catalog: Record<string, { models?: Record<string, { tool_call?: boolean }> }>;
+    try {
+      const res = await fetch("https://models.dev/api.json", { signal: controller.signal });
+      catalog = (await res.json()) as typeof catalog; // inside the timeout, like the request
+    } finally {
+      clearTimeout(timer);
+    }
     for (const [id, model] of Object.entries(catalog["google-vertex"]?.models ?? {})) {
       if (publisherOf(id) === "maas" && model.tool_call !== false) ids.add(id);
     }
@@ -321,7 +344,7 @@ export async function probe(project: string, region: string, model: string, dead
 }
 
 /**
- * Probe every model, six at a time. A model whose turn comes after the deadline is reported
+ * Probe every model, eight at a time. A model whose turn comes after the deadline is reported
  * as not checked rather than delaying the answer past the client's RPC timeout.
  */
 export async function probeAll(
@@ -339,7 +362,7 @@ export async function probeAll(
         const i = next++;
         out[i] =
           deadline - Date.now() < 2000
-            ? { id: models[i], publisher: publisherOf(models[i]) ?? "anthropic", kind: "error", status: 0, detail: "not checked: discovery ran out of time; discover fewer families" }
+            ? { id: models[i], publisher: publisherOf(models[i]) ?? "anthropic", kind: "error", status: 0, detail: "discovery ran out of time; discover fewer families" }
             : await probe(project, region, models[i], deadline);
       }
     }),

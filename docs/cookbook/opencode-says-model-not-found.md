@@ -15,7 +15,13 @@ An agent on **OpenCode (Vertex)** fails at its first message with an error like 
    paseo plugin ls
    ```
 
-2. If it is disabled or failed, reload it:
+2. If it is disabled, enable it:
+
+   ```bash
+   paseo plugin enable vertex-ai
+   ```
+
+   If it failed, reload it:
 
    ```bash
    paseo plugin reload vertex-ai

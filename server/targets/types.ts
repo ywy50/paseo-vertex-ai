@@ -1,3 +1,4 @@
+import { MODEL_ID } from "../../shared/families";
 import type { TargetKey, TargetOptions, VertexSettings } from "../../shared/settings";
 
 /** Written into each provider the plugin owns, so it can find and remove its own entries. */
@@ -17,7 +18,8 @@ export const OWNERSHIP_MARKERS: readonly string[] = [MANAGED_MARKER, ...LEGACY_M
  * A harness that gets a Vertex-backed Paseo provider. Each target extends one of Paseo's
  * first-class providers (claude, opencode, ...) and points it at Vertex.
  * Add a target: implement this interface, add its options under `targets` in
- * shared/settings.ts, and list it in index.ts. The settings screen picks it up from there.
+ * shared/settings.ts, list it in server/targets/index.ts, and add its row to TARGETS in
+ * client/settings-screen.tsx.
  */
 export interface Target {
   /** Key under settings.targets. */
@@ -43,8 +45,9 @@ export function options(settings: VertexSettings, target: Target): TargetOptions
   return settings.targets[target.id];
 }
 
+/** The saved models this target runs. IDs that are not plain model IDs never reach a config. */
 export function modelsFor(settings: VertexSettings, target: Target): string[] {
-  return settings.models.filter((m) => target.supports(m));
+  return settings.models.filter((m) => MODEL_ID.test(m) && target.supports(m));
 }
 
 export function modelLabel(settings: VertexSettings, id: string): string {

@@ -8,9 +8,34 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  release:
+  # Installs the dev dependencies and runs the checks with a read-only token. Third-party npm
+  # code runs only here, never next to the publishing permissions.
+  verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - name: Check the tag belongs to main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: Check versions and release notes
+        run: node tools/release.mjs "$GITHUB_REF_NAME" dist/release-notes.md
+      - run: npm ci --ignore-scripts
+      - run: npm run typecheck
+      - run: npm test
+
+  # Packages the tagged tree with git archive, attests it and publishes the release. It installs
+  # nothing: tools/release.mjs uses only Node's own modules.
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
       id-token: write
@@ -23,14 +48,10 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-          cache: npm
       - name: Check the tag belongs to main
         run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
       - name: Check versions and extract release notes
         run: node tools/release.mjs "$GITHUB_REF_NAME" dist/release-notes.md
-      - run: npm ci --ignore-scripts
-      - run: npm run typecheck
-      - run: npm test
       - name: Package the tagged source and checksum
         run: |
           set -euo pipefail

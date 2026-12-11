@@ -36,14 +36,20 @@ export const targetState = z.object({
   /** Whether Paseo's config currently has this plugin's provider under the ID. */
   present: z.boolean(),
   /** The ID is taken by a provider this plugin did not write. */
-  foreign: z.boolean().optional(),
+  foreign: z.boolean(),
   models: z.array(z.string()),
 });
+export type TargetState = z.output<typeof targetState>;
 
-/** Write (or remove) the Paseo provider of every target from the saved settings. */
+/**
+ * Write (or remove) the Paseo provider of every target from the saved settings. Providers this
+ * plugin wrote under an ID no longer in use are removed only when named in `renamed` (the IDs a
+ * save just replaced) or with `sweep` (the Apply button), never by the automatic rewrites: a
+ * second install of the plugin would otherwise remove this one's providers.
+ */
 export const applyRpc = defineRpc({
   name: "vertex.apply",
-  input: z.object({}),
+  input: z.object({ renamed: z.array(z.string()).optional(), sweep: z.boolean().optional() }),
   output: z.object({
     ok: z.boolean(),
     notes: z.array(z.string()),

@@ -9,10 +9,10 @@
 
 ## Steps
 
-1. Check whether an ADC token can be made at all:
+1. Check whether an ADC token can be made at all. This prints only whether it worked, not the token:
 
    ```bash
-   gcloud auth application-default print-access-token
+   gcloud auth application-default print-access-token >/dev/null && echo "ADC works"
    ```
 
 2. If that fails, or prints a reauthentication message, sign in again. It opens a browser for the Google account that has access to the project:

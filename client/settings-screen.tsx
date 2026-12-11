@@ -6,11 +6,12 @@ import {
   SettingsInput,
   SettingsRow,
   SettingsSection,
+  type SettingsInputHandle,
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Switch, Text, View } from "react-native";
+import { AccessibilityInfo, Platform, Pressable, Switch, Text, View } from "react-native";
 import { FAMILIES, familyOf, modelOrder as newestFirst, publisherOf } from "../shared/families";
 import { applyRpc, type DiscoveredModel, type DiscoveryResult, discoverRpc, statusRpc } from "../shared/rpc";
 import {
@@ -19,15 +20,19 @@ import {
   type Draft,
   draftOf,
   fromDraft,
+  LOCATION,
   normalizeRegion,
   PROJECT_ID,
   PROVIDER_ID,
   newestSettings,
+  placeEdited,
   refreshDraft,
   stillTouched,
   type TargetDraft,
+  textOf,
+  usableProviderId,
 } from "../shared/draft";
-import { REGION, type TargetKey, type VertexSettings, vertexSettings } from "../shared/settings";
+import { type TargetKey, type VertexSettings, vertexSettings } from "../shared/settings";
 
 /** Text fields save this long after the last keystroke. */
 const AUTOSAVE_MS = 900;
@@ -57,9 +62,12 @@ const TARGETS: { key: TargetKey; name: string; add: string; hint: string; runs(i
   },
 ];
 
-/** No answer in time, discovery out of time, or rate limited: says nothing about the model. */
+/**
+ * No answer in time, discovery out of time, rate limited, a credentials problem (401) or a
+ * server error (5xx, Anthropic's 529): says nothing about the model itself.
+ */
 function notChecked(m: DiscoveredModel): boolean {
-  return m.kind === "error" && (m.status === 0 || m.status === 429);
+  return m.kind === "error" && (m.status === 0 || m.status === 401 || m.status === 429 || m.status >= 500);
 }
 
 /** One line per probe result. The server's detail is added only where it says more. */
@@ -76,7 +84,8 @@ function describe(m: DiscoveredModel): string {
     case "denied":
       return m.detail.replace(/^permission denied/i, "Permission denied");
     default:
-      return notChecked(m) ? `Not checked: ${m.detail}` : `Error (HTTP ${m.status}): ${m.detail}`;
+      // Older plugin processes prefixed the deadline detail with "not checked:" themselves.
+      return notChecked(m) ? `Not checked: ${m.detail.replace(/^not checked:\s*/i, "")}` : `Error (HTTP ${m.status}): ${m.detail}`;
   }
 }
 
@@ -85,7 +94,8 @@ function describe(m: DiscoveredModel): string {
  * Neutral reasons stay muted; only the ones worth noticing get a status colour.
  */
 type Tone = "muted" | "warning" | "danger";
-const REASON: Record<Exclude<DiscoveredModel["kind"], "ok">, { icon: string; tone: Tone; short: string; note?: string }> = {
+type ReasonKey = Exclude<DiscoveredModel["kind"], "ok"> | "unchecked";
+const REASON: Record<ReasonKey, { icon: string; tone: Tone; short: string; note?: string }> = {
   not_enabled: { icon: "CircleSlash", tone: "muted", short: "not enabled" },
   data_sharing: {
     icon: "ShieldAlert",
@@ -96,7 +106,12 @@ const REASON: Record<Exclude<DiscoveredModel["kind"], "ok">, { icon: string; ton
   blocked: { icon: "ShieldX", tone: "danger", short: "blocked by policy" },
   denied: { icon: "Lock", tone: "danger", short: "permission denied" },
   error: { icon: "TriangleAlert", tone: "warning", short: "failed" },
+  unchecked: { icon: "Clock", tone: "muted", short: "not checked" },
 };
+
+function reasonKey(m: DiscoveredModel): ReasonKey {
+  return notChecked(m) ? "unchecked" : ((m.kind === "ok" ? "error" : m.kind) as ReasonKey);
+}
 
 function toneColor(theme: PluginSurfaceProps["theme"], tone: Tone): string {
   return tone === "danger" ? theme.colors.statusDanger : tone === "warning" ? theme.colors.statusWarning : theme.colors.foregroundMuted;
@@ -104,7 +119,7 @@ function toneColor(theme: PluginSurfaceProps["theme"], tone: Tone): string {
 
 /** One unavailable model: icon, name, and the reason in its tone. Read-only. */
 function UnavailableRow({ theme, label, model }: { theme: PluginSurfaceProps["theme"]; label: string; model: DiscoveredModel }) {
-  const reason = REASON[model.kind as keyof typeof REASON] ?? REASON.error;
+  const reason = REASON[reasonKey(model)];
   const color = toneColor(theme, reason.tone);
   return (
     <View
@@ -143,7 +158,7 @@ function OfferedProblemRow({
   disabled: boolean;
   onRemove(): void;
 }) {
-  const reason = REASON[model.kind as keyof typeof REASON] ?? REASON.error;
+  const reason = REASON[reasonKey(model)];
   const color = toneColor(theme, reason.tone);
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 16, paddingVertical: 12 }}>
@@ -153,7 +168,7 @@ function OfferedProblemRow({
         <Text style={{ color, fontSize: 13 }}>
           Not callable any more: {describe(model).replace(/^./, (c) => c.toLowerCase())}
         </Text>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>Offered in {runsOn}. Switch it off to remove it.</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{runsOn}. Switch it off to remove it.</Text>
       </View>
       <Switch
         accessibilityLabel={`Offer ${label}. Not callable any more: ${describe(model)}`}
@@ -161,6 +176,9 @@ function OfferedProblemRow({
         disabled={disabled}
         onValueChange={(on) => (on ? undefined : onRemove())}
         trackColor={{ true: theme.colors.accent, false: theme.colors.border }}
+        // Thumb colours from the theme; without them react-native-web draws its own teal thumb.
+        thumbColor={theme.colors.foreground}
+        {...({ activeThumbColor: theme.colors.foreground } as object)}
       />
     </View>
   );
@@ -169,7 +187,7 @@ function OfferedProblemRow({
 /** "7 not enabled · 3 need data sharing", in the order of REASON. */
 function breakdown(models: DiscoveredModel[]): string {
   const counts = new Map<string, number>();
-  for (const m of models) counts.set(m.kind, (counts.get(m.kind) ?? 0) + 1);
+  for (const m of models) counts.set(reasonKey(m), (counts.get(reasonKey(m)) ?? 0) + 1);
   return (Object.keys(REASON) as (keyof typeof REASON)[])
     .filter((kind) => counts.has(kind))
     .map((kind) => `${counts.get(kind)} ${REASON[kind].short}`)
@@ -302,7 +320,7 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   const status = useQuery({ queryKey: ["vertex-status"], queryFn: () => statusCall({}) });
   const applying = useMutation({
-    mutationFn: () => applyCall({}),
+    mutationFn: (input: { renamed?: string[]; sweep?: boolean } = {}) => applyCall(input),
     onSettled: () => queryClient.invalidateQueries({ queryKey: ["vertex-status"] }),
   });
   // A discovery Paseo cut off may still finish on the server, which keeps its result; reloading
@@ -319,17 +337,30 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [inputsKey, setInputsKey] = useState(0);
   const [unavailableOpen, setUnavailableOpen] = useState(false);
   const [pending, setPending] = useState(false);
-  // A save that kept failing (conflicts the retry could not resolve). Shown until one succeeds.
+  // A save that kept failing, and the last reason Paseo gave. Shown until one succeeds.
   const [unsaved, setUnsaved] = useState(false);
+  const [failReason, setFailReason] = useState<string | null>(null);
   // Bumped when the save queue goes idle, to re-run the sync check a busy moment skipped.
   const [syncTick, setSyncTick] = useState(0);
   // Refs for code that runs later (timers, the save queue) and must see the latest values.
   const draftRef = useRef<Draft | null>(null);
   const pendingRef = useRef(false);
+  // Switch changes whose save failed; every later save applies them again until one succeeds.
+  const failedChanges = useRef<((base: VertexSettings) => VertexSettings)[]>([]);
+  const lastRevision = useRef<string | null>(null);
   const busyRef = useRef(0);
   const latest = useRef(settings);
   latest.current = settings;
   draftRef.current = draft;
+  // Project or region typed here and not used yet; saved when the screen closes.
+  const placeRef = useRef(false);
+  placeRef.current = !!draft && settings.status === "ready" && placeEdited(draft, settings.values);
+  // The text inputs, by draft field, so a change made elsewhere can replace one field's text
+  // without remounting every input (which would drop focus and anything half-typed).
+  const inputs = useRef<Record<string, SettingsInputHandle | null>>({});
+  const inputRef = useCallback((field: string) => (handle: SettingsInputHandle | null) => {
+    inputs.current[field] = handle;
+  }, []);
 
   const revision = settings.status === "ready" ? settings.revision : null;
   useEffect(() => {
@@ -340,28 +371,40 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       setDraft(draftOf(s.values));
       return;
     }
-    if (pendingRef.current || busyRef.current > 0) return;
-    // Changed elsewhere: take the saved text for every field not edited here, and remount the
-    // inputs, which read their text only when mounted.
-    const next = refreshDraft(current, s.values);
-    if (JSON.stringify(next) !== JSON.stringify(current)) {
-      setDraft(next);
-      setInputsKey((k) => k + 1);
+    const revisionChanged = lastRevision.current !== s.revision;
+    lastRevision.current = s.revision;
+    if (busyRef.current > 0) return;
+    if (pendingRef.current) {
+      // An edit a failed save left behind is tried again when the settings change (they became
+      // readable again, or another device saved), never in a loop while saving keeps failing.
+      if (revisionChanged) setPending(true);
+      return;
     }
+    // Changed elsewhere: take the saved text for every field not edited here. Inputs read their
+    // text only when mounted, so each changed field gets its new text through its handle; if a
+    // handle is missing, all inputs are remounted instead.
+    const next = refreshDraft(current, s.values);
+    if (JSON.stringify(next) === JSON.stringify(current)) return;
+    const fields = ["project", "region", "modelLabel", ...TARGETS.flatMap(({ key }) => [`${key}.providerId`, `${key}.label`, `${key}.command`])];
+    const changed = fields.filter((f) => textOf(next, f) !== textOf(current, f));
+    draftRef.current = next;
+    setDraft(next);
+    if (changed.some((f) => !inputs.current[f])) setInputsKey((k) => k + 1);
+    else for (const f of changed) inputs.current[f]?.replaceText(textOf(next, f));
   }, [revision, syncTick]);
 
   // Stable handlers with functional updates, so an input that keeps its first callback
   // still updates the current draft.
   const edit = useCallback((field: string, update: (d: Draft) => Draft) => {
+    const current = draftRef.current;
+    if (!current) return;
+    const changed = update(current);
+    if (textOf(changed, field) === textOf(current, field)) return; // no new text, e.g. replaceText
+    const next = { ...changed, touched: current.touched.includes(field) ? current.touched : [...current.touched, field] };
+    draftRef.current = next;
     pendingRef.current = true;
     setPending(true);
-    setDraft((current) => {
-      if (!current) return current;
-      const changed = update(current);
-      const next = { ...changed, touched: current.touched.includes(field) ? current.touched : [...current.touched, field] };
-      draftRef.current = next;
-      return next;
-    });
+    setDraft(next);
   }, []);
   const onChange = useMemo(() => {
     const top = (key: "project" | "region" | "modelLabel") => (text: string) =>
@@ -404,7 +447,7 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   );
   const queue = useRef<Promise<boolean>>(Promise.resolve(true));
   const commit = useCallback(
-    (change?: (base: VertexSettings) => VertexSettings): Promise<boolean> => {
+    (change?: (base: VertexSettings) => VertexSettings, opts: { place?: boolean } = {}): Promise<boolean> => {
       const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
       // The draft a save was built from is settled only if nobody typed since. A field whose text
       // is now saved follows the saved settings again; a field whose text was rejected (too short,
@@ -425,30 +468,52 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       const run = async (): Promise<boolean> => {
         busyRef.current += 1;
         try {
+          let reason: string | null = null;
           for (let attempt = 0; attempt < 3; attempt++) {
             const s = latest.current;
-            if (s.status !== "ready") return false;
+            if (s.status !== "ready") {
+              // The settings cannot be read right now: keep the edit and retry once they can.
+              pendingRef.current = true;
+              if (change && !failedChanges.current.includes(change)) failedChanges.current.push(change);
+              setFailReason("Paseo cannot read the plugin's settings right now");
+              setUnsaved(true);
+              return false;
+            }
             const fresh = freshSettings(s.values, s.revision);
             const used = draftRef.current;
-            const base = used ? fromDraft(fresh.values, used) : fresh.values;
-            const next = change ? change(base) : base;
+            const base = used ? fromDraft(fresh.values, used, { place: opts.place ?? false }) : fresh.values;
+            const changes = [...failedChanges.current.filter((f) => f !== change), ...(change ? [change] : [])];
+            const next = changes.reduce((doc, f) => f(doc), base);
             if (JSON.stringify(next) === JSON.stringify(fresh.values)) {
               settle(used, next);
+              failedChanges.current = [];
               setUnsaved(false);
+              setFailReason(null);
               return true;
             }
             if (await s.save(next, fresh.revision)) {
               settle(used, next);
+              failedChanges.current = [];
               setUnsaved(false);
-              applyNow();
+              setFailReason(null);
+              // A save that changed provider IDs names the old ones, so the server removes them.
+              const renamed = (Object.keys(next.targets) as TargetKey[])
+                .map((k) => fresh.values.targets[k].providerId)
+                .filter((id) => !(Object.keys(next.targets) as TargetKey[]).some((k) => next.targets[k].providerId === id));
+              applyNow(renamed.length ? { renamed } : {});
               await wait(50); // let useSettings write the new revision to its cache before the next save
               return true;
             }
-            // A newer revision exists, ours or another device's: fetch it, then rebuild.
+            // Keep Paseo's reason: reload() below clears saveError. Then fetch the newer revision,
+            // ours or another device's, and rebuild.
+            await wait(30);
+            reason = latest.current.saveError ?? reason;
             await s.reload().catch(() => undefined);
             await wait(250);
           }
           pendingRef.current = true; // keep the edit in the fields
+          if (change && !failedChanges.current.includes(change)) failedChanges.current.push(change);
+          setFailReason(reason);
           setUnsaved(true);
           return false;
         } finally {
@@ -468,10 +533,17 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   commitRef.current = commit;
   useEffect(
     () => () => {
-      if (pendingRef.current) void commitRef.current();
+      // Leaving the screen is a deliberate end of typing, so the project and region go too.
+      if (pendingRef.current || placeRef.current) void commitRef.current(undefined, { place: true });
     },
     [],
   );
+
+  // Save problems are a live region for Android and web; iOS needs an explicit announcement.
+  const saveProblem = settings.status === "ready" && settings.saveError ? settings.saveError : unsaved ? failReason ?? "not saved" : null;
+  useEffect(() => {
+    if (saveProblem && Platform.OS === "ios") AccessibilityInfo.announceForAccessibility(`Saving failed: ${saveProblem}`);
+  }, [saveProblem]);
 
   // Autosave the text fields once typing pauses.
   useEffect(() => {
@@ -530,10 +602,13 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const ran = discovery.variables;
   const result =
     discovery.data?.ok && ran && ran.project === values.project && ran.region === values.region
-      ? { models: discovery.data.models, credentials: discovery.data.credentials }
+      ? { models: discovery.data.models, credentials: discovery.data.credentials, families: ran.families }
       : kept && kept.project === values.project && kept.region === values.region
-      ? { models: kept.models, credentials: kept.credentials }
+      ? { models: kept.models, credentials: kept.credentials, families: kept.families }
       : null;
+  // Families switched on since that discovery: nothing is known about them yet.
+  const unsearched = result ? values.families.filter((f) => !result.families.includes(f)) : [];
+  const searchedAny = !!result && values.families.length > unsearched.length;
   // Offered models are the saved selection, shown with or without a Discover. Discovery
   // results show only the families switched on, and only models not offered yet: switching
   // one on moves it up into Offered models.
@@ -555,17 +630,16 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     .sort((a, b) => newestFirst(a.id, b.id));
 
   async function runDiscovery() {
-    const current = draftRef.current ?? d;
-    const project = current.project.trim();
-    const typedRegion = normalizeRegion(current.region);
-    const region = REGION.test(typedRegion) ? typedRegion : values.region;
-    // Save pending edits first: Discover never discards what was just typed, and the project
-    // it checks is the saved one, so switching a model on afterwards creates the provider.
-    // Nothing is saved after Discover returns, so edits made while it ran are never undone.
+    // Save pending edits first, the project and region included: pressing Discover is using
+    // them. The project it checks is then the saved one, so switching a model on afterwards
+    // creates the provider. Nothing is saved after Discover returns, so edits made while it ran
+    // are never undone.
     setPending(false);
-    await commit();
+    await commit(undefined, { place: true });
+    const s = latest.current;
+    const now = s.status === "ready" ? freshSettings(s.values, s.revision).values : values;
     await discovery
-      .mutateAsync({ project, region, families: latest.current.status === "ready" ? latest.current.values.families : values.families })
+      .mutateAsync({ project: now.project, region: now.region, families: now.families })
       .catch((e) => ({ ok: false as const, error: errorText(e), models: [] }));
   }
 
@@ -590,7 +664,10 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   }
 
   const label = (id: string) => values.modelLabel.replaceAll("{id}", id);
-  const runsOn = (id: string) => TARGETS.filter((t) => t.runs(id)).map((t) => t.name).join(" and ");
+  // Which harnesses can run a model, and which of them are switched on and so offer it.
+  const canRun = (id: string) => TARGETS.filter((t) => t.runs(id)).map((t) => t.name).join(" and ");
+  const runsOn = (id: string) => TARGETS.filter((t) => t.runs(id) && values.targets[t.key].enabled).map((t) => t.name).join(" and ");
+  const offeredIn = (id: string) => (runsOn(id) ? `Offered in ${runsOn(id)}` : `Not offered: ${canRun(id)} is turned off`);
   const modelLabelError = d.modelLabel.includes("{id}") ? null : "Must contain {id}. Not saved.";
   const discoveryError =
     discovery.data && !discovery.data.ok
@@ -601,28 +678,42 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           : errorText(discovery.error)
         : null;
   const projectOk = PROJECT_ID.test(d.project.trim());
+  const regionOk = LOCATION.test(normalizeRegion(d.region));
+  const placeWaiting = placeEdited(d, values);
+  // Typed project or region text that cannot be used: Use and Discover stay disabled for it.
+  const placeInvalid = (d.touched.includes("project") && !projectOk) || (d.touched.includes("region") && !regionOk);
+  // What saving the draft would keep, to explain a typed value that would not be saved.
+  const wouldSave = fromDraft(values, d);
   const notes = applying.data?.notes ?? status.data?.lastApply ?? [];
   const familyCount = values.families.length;
 
   const saveError = settings.saveError
     ? `Saving failed: ${String(settings.saveError)}`
     : unsaved
-      ? "Some changes are not saved: the settings kept changing elsewhere. Edit again to retry."
+      ? failReason
+        ? `Some changes are not saved: ${failReason}. Edit again to retry.`
+        : "Some changes are not saved: the settings kept changing elsewhere. Edit again to retry."
       : null;
   const saveState = pending || settings.saving || applying.isPending ? "Saving…" : "All changes saved";
+  const saveLine = !placeWaiting
+    ? `Changes save automatically. ${saveState}`
+    : placeInvalid
+      ? `Changes save automatically. ${saveState}, except the project or region, which is not valid yet.`
+      : `Changes save automatically. ${saveState}, except the project and region: press Use or Discover.`;
 
   return (
     <View>
       <Text style={saveError ? styles.saveError : styles.saveLine} accessibilityLiveRegion="polite">
-        {saveError ?? `Changes save automatically. ${saveState}`}
+        {saveError ?? saveLine}
       </Text>
 
       <SettingsSection title="Google Cloud">
         <SettingsCard>
           <SettingsInput
             key={`project-${inputsKey}`}
+            ref={inputRef("project")}
             label="Project ID"
-            hint="The Google Cloud project that is billed for every request. Which models you can use depends on what this project has access to in Model Garden."
+            hint="The Google Cloud project that is billed for every request. Which models you can use depends on what this project has access to in Model Garden. Takes effect when you press Use or Discover, or leave this screen."
             initialValue={d.project}
             placeholder="my-gcp-project"
             error={d.project.trim() && !projectOk ? "Not a Google Cloud project ID: 6 to 30 lowercase letters, digits and dashes, starting with a letter. Not saved." : null}
@@ -630,12 +721,26 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           />
           <SettingsInput
             key={`region-${inputsKey}`}
+            ref={inputRef("region")}
             label="Region"
-            hint="Where requests are served. global works for most models; otherwise a Vertex region such as us-east5."
+            hint="Where requests are served. global works for most models; otherwise us, eu, or a Vertex region such as us-east5."
             initialValue={d.region}
             placeholder="global"
+            error={d.region.trim() && !regionOk ? "Not a Vertex location: global, us, eu, or a region such as us-east5. Not saved." : null}
             onChangeText={onChange.region}
           />
+          {placeWaiting ? (
+            <SettingsAction
+              label={`Use ${projectOk ? d.project.trim() : values.project || "this project"} · ${regionOk ? normalizeRegion(d.region) : values.region}`}
+              hint="Every Vertex provider then bills this project. Discover does this too."
+              actionLabel="Use"
+              disabled={placeInvalid}
+              onPress={() => {
+                setPending(false);
+                void commit(undefined, { place: true });
+              }}
+            />
+          ) : null}
         </SettingsCard>
       </SettingsSection>
 
@@ -655,7 +760,7 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
                     theme={theme}
                     label={label(id)}
                     model={m}
-                    runsOn={runsOn(id)}
+                    runsOn={offeredIn(id)}
                     disabled={settings.saving}
                     onRemove={() => toggleModel(id, false)}
                   />
@@ -665,7 +770,7 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
                 <SettingsSwitch
                   key={id}
                   label={label(id)}
-                  hint={m ? `${describe(m)} · Offered in ${runsOn(id)}` : `Offered in ${runsOn(id)}`}
+                  hint={m ? `${describe(m)} · ${offeredIn(id)}` : offeredIn(id)}
                   value
                   disabled={settings.saving}
                   onValueChange={(on) => toggleModel(id, on)}
@@ -696,32 +801,46 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
                 ? "Finding the models and sending each one a short test request…"
                 : !projectOk
                   ? "Enter a valid project ID first"
+                  : d.touched.includes("region") && !regionOk
+                    ? "Enter a valid region first"
                   : result?.credentials
                     ? `Signed in with ${result.credentials}`
                     : "Uses Application Default Credentials on the daemon machine (gcloud auth application-default login)"
             }
             actionLabel={discovery.isPending ? "Checking…" : "Discover"}
-            disabled={discovery.isPending || !projectOk || familyCount === 0}
+            disabled={discovery.isPending || !projectOk || (d.touched.includes("region") && !regionOk) || familyCount === 0}
             onPress={() => void runDiscovery()}
           />
           {discoveryError ? <SettingsRow label="Discovery failed" error={discoveryError} /> : null}
           {(discovery.data?.notes ?? []).map((note, i) => (
             <SettingsRow key={`dnote-${i}`} label="Note" hint={note} />
           ))}
-          {result && found.length === 0 && unavailable.length === 0 && alreadyOffered === 0 ? (
-            <SettingsRow label="No models found" hint="Nothing in the selected families. Choose other families and discover again." />
+          {unsearched.length > 0 ? (
+            <SettingsRow
+              label={`Not discovered yet: ${unsearched.map((id) => FAMILIES.find((f) => f.id === id)?.label ?? id).join(", ")}`}
+              hint="Switched on after the last Discover. Discover again to check them."
+            />
           ) : null}
-          {result && found.length === 0 && (unavailable.length > 0 || alreadyOffered > 0) ? (
+          {searchedAny && found.length === 0 && unavailable.length === 0 && alreadyOffered === 0 ? (
+            <SettingsRow label="No models found" hint="Nothing in the families discovered. Choose other families and discover again." />
+          ) : null}
+          {searchedAny && found.length === 0 && (unavailable.length > 0 || alreadyOffered > 0) ? (
             <SettingsRow
               label="No new callable models"
-              hint={alreadyOffered > 0 ? "Every callable model in these families is already offered." : "This project cannot call any model in these families."}
+              hint={
+                alreadyOffered > 0
+                  ? "Every callable model in these families is already offered."
+                  : unavailable.some(notChecked)
+                    ? "None answered, and some could not be checked. Discover again, or choose fewer families."
+                    : "This project cannot call any model in these families."
+              }
             />
           ) : null}
           {found.map((id) => (
             <SettingsSwitch
               key={id}
               label={label(id)}
-              hint={`${describe(byId.get(id)!)} · Runs in ${runsOn(id)}`}
+              hint={`${describe(byId.get(id)!)} · Runs in ${canRun(id)}${runsOn(id) ? "" : ", which is turned off"}`}
               value={false}
               disabled={settings.saving}
               onValueChange={(on) => toggleModel(id, on)}
@@ -762,6 +881,7 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsInput
             key={`model-label-${inputsKey}`}
+            ref={inputRef("modelLabel")}
             label="Name in Paseo's model picker"
             hint="How each model is named when you choose a model for an agent in Paseo. {id} is replaced by the Vertex model ID, so vertex-{id} shows vertex-claude-sonnet-5-5."
             error={modelLabelError}
@@ -787,6 +907,7 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
               />
               <SettingsInput
                 key={`${t.key}-id-${inputsKey}`}
+                ref={inputRef(`${t.key}.providerId`)}
                 label="Provider ID"
                 hint="This provider's internal name in Paseo's configuration. Change it only if it clashes with another provider."
                 error={
@@ -795,23 +916,29 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
                     : BUILT_IN_PROVIDER_IDS.includes(td.providerId.trim())
                       ? "That is one of Paseo's built-in providers. Not saved."
                       : clashingIds(d).has(td.providerId.trim())
-                      ? "Another harness here already uses this ID. Neither ID is saved until they differ."
-                      : null
+                        ? "Another harness here already uses this ID. Neither ID is saved until they differ."
+                        : d.touched.includes(`${t.key}.providerId`) && usableProviderId(td.providerId.trim()) && wouldSave.targets[t.key].providerId !== td.providerId.trim()
+                          ? "The other harness keeps this ID until its own new ID is valid. Not saved yet."
+                          : null
                 }
                 initialValue={td.providerId}
                 onChangeText={onChange.targets[t.key].providerId}
               />
               <SettingsInput
                 key={`${t.key}-name-${inputsKey}`}
+                ref={inputRef(`${t.key}.label`)}
                 label="Provider name"
                 hint="The name this provider has in Paseo's model picker, next to Claude, OpenCode and the others."
+                error={td.label.trim() ? null : "Cannot be empty. Not saved."}
                 initialValue={td.label}
                 onChangeText={onChange.targets[t.key].label}
               />
               <SettingsInput
                 key={`${t.key}-command-${inputsKey}`}
+                ref={inputRef(`${t.key}.command`)}
                 label={`${t.name} command`}
                 hint={`The program Paseo starts for these agents. A bare name such as ${t.key} is looked up on the PATH of the machine Paseo runs on.`}
+                error={td.command.trim() ? null : "Cannot be empty. Not saved."}
                 initialValue={td.command}
                 onChangeText={onChange.targets[t.key].command}
               />
@@ -857,7 +984,7 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
             hint="Every change already does this. Use it only after editing Paseo's config by hand."
             actionLabel={applying.isPending ? "Writing…" : "Apply"}
             disabled={applying.isPending}
-            onPress={() => applying.mutate()}
+            onPress={() => applying.mutate({ sweep: true })}
           />
         </SettingsCard>
       </SettingsSection>

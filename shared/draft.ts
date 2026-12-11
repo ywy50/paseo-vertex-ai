@@ -1,7 +1,7 @@
 // The settings screen's text-field draft and how it becomes a settings document. Plain
 // functions, shared so they can be tested without React Native.
 
-import { REGION, type TargetKey, type VertexSettings, vertexSettingsSchema } from "./settings";
+import { type TargetKey, type VertexSettings, vertexSettingsSchema } from "./settings";
 
 export const PROVIDER_ID = /^[a-z][a-z0-9-]*$/;
 /** Paseo's own provider IDs. A plugin provider with one of these would override the built-in. */
@@ -38,6 +38,42 @@ export interface Draft {
  */
 export const PROJECT_ID = /^(?:[a-z][a-z0-9.-]*[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 
+/**
+ * A location the screen may save: global, the us and eu multi-regions, or a region such as
+ * us-east5 or europe-west4. Stricter than the stored REGION rule, which older documents must
+ * still pass, so a half-typed "us-e" is never taken for a location.
+ */
+export const LOCATION = /^(?:global|us|eu|[a-z]+-[a-z]+[0-9]+)$/;
+
+/** The text a draft field holds, by its touched name ("project", "claude.label", ...). */
+export function textOf(d: Draft, field: string): string {
+  if (field === "project" || field === "region" || field === "modelLabel") return d[field];
+  const [key, name] = field.split(".") as [TargetKey, keyof TargetDraft];
+  return d.targets[key]?.[name] ?? "";
+}
+
+/** The saved value a draft field stands for. */
+function savedOf(values: VertexSettings, field: string): string {
+  if (field === "project" || field === "region" || field === "modelLabel") return values[field];
+  const [key, name] = field.split(".") as [TargetKey, keyof TargetDraft];
+  return values.targets[key]?.[name] ?? "";
+}
+
+/** The text as it would be saved: trimmed, and the region also lowercased. */
+function normalized(field: string, text: string): string {
+  return field === "region" ? normalizeRegion(text) : text.trim();
+}
+
+/**
+ * Whether the project or region typed here differs from the saved one. Those two are saved
+ * only on purpose (Use, Discover, or leaving the screen), never while typing: a pause after
+ * "acme-dev" while typing "acme-dev-sandbox" would otherwise point every provider at another
+ * real project.
+ */
+export function placeEdited(d: Draft, values: VertexSettings): boolean {
+  return (["project", "region"] as const).some((f) => d.touched.includes(f) && normalized(f, d[f]) !== values[f]);
+}
+
 export function draftOf(v: VertexSettings): Draft {
   const targets = {} as Record<TargetKey, TargetDraft>;
   for (const key of TARGET_KEYS) {
@@ -47,10 +83,15 @@ export function draftOf(v: VertexSettings): Draft {
   return { project: v.project, region: v.region, modelLabel: v.modelLabel, targets, touched: [] };
 }
 
-/** The draft with every untouched field taken from the saved settings. */
+/**
+ * The draft with every untouched field taken from the saved settings. A field whose text
+ * already saves as the stored value keeps its text, so a trailing space or capitals typed here
+ * are not replaced (and the input not reset) after this screen's own save.
+ */
 export function refreshDraft(current: Draft, values: VertexSettings): Draft {
   const fresh = draftOf(values);
-  const pick = <T,>(field: string, mine: T, theirs: T) => (current.touched.includes(field) ? mine : theirs);
+  const pick = (field: string, mine: string, theirs: string) =>
+    current.touched.includes(field) || normalized(field, mine) === theirs ? mine : theirs;
   const targets = {} as Record<TargetKey, TargetDraft>;
   for (const key of TARGET_KEYS) {
     const mine = current.targets[key];
@@ -84,7 +125,8 @@ export function normalizeRegion(text: string): string {
  * are all different. If an edit would give two harnesses the same ID, every harness keeps its
  * saved ID, because a shared ID would make one harness overwrite or remove the other's provider.
  */
-export function fromDraft(values: VertexSettings, d: Draft): VertexSettings {
+export function fromDraft(values: VertexSettings, d: Draft, opts: { place?: boolean } = {}): VertexSettings {
+  const place = opts.place ?? true;
   const touched = (field: string) => d.touched.includes(field);
   const keep = (field: string, text: string, saved: string) => (touched(field) ? text.trim() || saved : saved);
   const wanted = Object.fromEntries(
@@ -109,8 +151,8 @@ export function fromDraft(values: VertexSettings, d: Draft): VertexSettings {
   const project = d.project.trim();
   return {
     ...values,
-    project: touched("project") && PROJECT_ID.test(project) ? project : values.project,
-    region: touched("region") && REGION.test(region) ? region : values.region,
+    project: place && touched("project") && PROJECT_ID.test(project) ? project : values.project,
+    region: place && touched("region") && LOCATION.test(region) ? region : values.region,
     modelLabel: touched("modelLabel") && d.modelLabel.includes("{id}") ? d.modelLabel.trim() : values.modelLabel,
     targets,
   };
@@ -122,19 +164,7 @@ export function fromDraft(values: VertexSettings, d: Draft): VertexSettings {
  * built. They stay touched, so a re-sync does not replace text the user is still working on.
  */
 export function stillTouched(d: Draft, values: VertexSettings): string[] {
-  const now = (field: string): string => {
-    if (field === "project") return d.project.trim();
-    if (field === "region") return normalizeRegion(d.region);
-    if (field === "modelLabel") return d.modelLabel.trim();
-    const [key, name] = field.split(".") as [TargetKey, keyof TargetDraft];
-    return d.targets[key]?.[name]?.trim() ?? "";
-  };
-  const saved = (field: string): string => {
-    if (field === "project" || field === "region" || field === "modelLabel") return values[field];
-    const [key, name] = field.split(".") as [TargetKey, keyof TargetDraft];
-    return values.targets[key]?.[name] ?? "";
-  };
-  return d.touched.filter((field) => now(field) !== saved(field));
+  return d.touched.filter((field) => normalized(field, textOf(d, field)) !== savedOf(values, field));
 }
 
 /** Provider IDs that two harnesses would share if the draft were saved as typed. */

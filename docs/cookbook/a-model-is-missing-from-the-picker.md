@@ -39,14 +39,18 @@ A model you switched on in **Vertex AI** does not appear under **Claude (Vertex)
 
 ## Background
 
-The plugin writes one entry per harness into `agents.providers` in Paseo's `config.json`, through the Paseo SDK, and marks each with the description prefix `Managed by the vertex-ai Paseo plugin`. Entries written by earlier builds start with `Managed by the paseo-vertex-models plugin`; the plugin still recognises them and rewrites them with the new prefix. It never touches an entry without one of these prefixes. If the provider ID you chose already belongs to another provider, the Status card says so, and nothing is written for that harness; choose another ID.
+The plugin writes one entry per harness into `agents.providers` in Paseo's `config.json`, through the Paseo SDK, and marks each with the description prefix `Managed by the vertex-ai Paseo plugin`. Entries written by earlier builds start with `Managed by the paseo-vertex-models plugin`; the plugin still recognises them and rewrites them with the new prefix. It never touches an entry without one of these prefixes. If the provider ID you chose already belongs to another provider (one you created, another plugin's, or a Paseo built-in), the Status card says so, and nothing is written for that harness; choose another ID.
 
 A model listed as callable during Discover can still be missing if it was switched on for a harness that cannot run it, as described in ground rule 2.
 
 ## Verify
 
-Start an agent on the model from the CLI, in a scratch directory. A reply means the provider and the model work:
+Start an agent on the model from the CLI, in a scratch directory. A reply means the provider and the model work. Set `MODEL` to the provider and model you were missing, as `paseo provider models` lists them:
 
 ```bash
-paseo run --provider claude-vertex/claude-sonnet-5-5 --title vertex-check "Reply with the single word ok"
+MODEL=claude-vertex/claude-sonnet-5-5
+```
+
+```bash
+paseo run --provider "$MODEL" --title vertex-check "Reply with the single word ok"
 ```

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-A Paseo plugin that adds Vertex AI-backed providers to Paseo, configured entirely inside Paseo: Google project, region, and models. It is independent of any other Vertex setup on the machine. It does not read or write `~/.claude/settings.json`, a gateway's `routing.json`, or the claude-code-vertex-harness.
+A Paseo plugin that adds Vertex AI-backed providers to Paseo, configured entirely inside Paseo: Google project, region, and models. It is independent of any other Vertex setup on the machine, and does not read or write `~/.claude/settings.json` or any other tool's configuration.
 
 ## Rules
 
@@ -30,7 +30,7 @@ A Paseo plugin that adds Vertex AI-backed providers to Paseo, configured entirel
 - `claude -p --settings '<layer>'` with the layer `claudeSettingsLayer` builds answered from Vertex for Opus, Sonnet and Haiku 5.5, while `~/.claude/settings.json` pointed Claude Code at a local gateway. With `ANTHROPIC_BASE_URL` set to a dead port inside the layer it still answered, so the calls go to Vertex directly.
 - Without the layer, the same user settings broke Vertex mode: the `ANTHROPIC_DEFAULT_*_MODEL` aliases and `modelOverrides` sent gateway model names to Vertex.
 - A Paseo provider `{extends: "claude", command: ["claude", "--settings", "<layer>"], models: [...]}` in `~/.paseo/config.json` ran an agent that answered on `claude-sonnet-5-5`. So Paseo passes the extra `command` arguments to Claude Code. **Superseded 2026-12-10:** for fast-mode models (Opus 5.5) Paseo adds its own `--settings` and the layer in the command is dropped; the layer now goes in `options.extraArgs.settings`. See "Release 0.1.1" below.
-- `server/gcp.ts` read `authorized_user` ADC without gcloud, listed 13 catalog models and classified them like the harness's probe.
+- `server/gcp.ts` read `authorized_user` ADC without gcloud, listed 13 catalog models and classified them.
 - On Paseo 0.19.3, the plugin's `apply()` (run with a `@getpaseo/client` client, the same `config.patch` call the plugin makes) wrote `claude-vertex`. The daemon kept `extends`, `command`, `models` and `description`, listed the three models at once, and an agent on `claude-vertex/claude-haiku-5-5` answered. With the target turned off, `apply()` removed the provider.
 - Installed from the local checkout with plugins enabled, no daemon restart: `paseo plugin ls` shows it `running`.
 
@@ -86,9 +86,28 @@ Subagents, verified the same day with `claude -p` and the plugin's layer, gatewa
 - **Multi-region hosts.** `us` and `eu` now use `aiplatform.<loc>.rep.googleapis.com`, as Google's SDKs do; the plugin's own calls used `us-aiplatform.googleapis.com`.
 - **A save queued as the screen closed could be lost.** The save queue now reads the newest settings and revision from Paseo's React Query cache (`SETTINGS_QUERY_KEY`, `["plugin-settings", <settings id>]`, written by `useSettings` after every save), which stays current after unmount; it falls back to the rendered snapshot. This relies on that internal cache key in Paseo 0.19.3; re-check it when raising `requirements.paseo`.
 
+### Bug review, fourth round (2026-12-10)
+
+Three independent reviews (server, settings screen, docs and release) after 0.1.2. Fixed:
+
+- **Provider entries kept stale keys.** Paseo 0.19.3 merges a `config.patch` into the existing entry: nested objects key by key, arrays replaced, `null` stored as `null`. Verified on the live daemon with a throwaway provider: a rewrite without a key kept it, a `null` was stored. So a removed base option or a hand-added `env` block survived every rewrite, and `needsApply` stayed true, rewriting on every agent open. `apply` now removes such an entry and writes it whole (`lingers`), puts back `metadataGeneration` if the removal changed it, and restores the old entry and `metadataGeneration` if the second patch is refused. The plugin owns only `PLUGIN_KEYS` (`extends`, `label`, `description`, `command`, `options`, `models`, and `env`, which it never writes); every other key, such as `enabled`, `paseoTools`, `additionalModels` and `shownModels` that Paseo's own app writes, is copied into the new entry, so switching the provider off in Paseo survives a rewrite. `fakePaseo` in test.mjs merges like the daemon.
+- **Out-of-order applies.** Settings and the provider list were read before joining the apply queue, so a slow `listAvailable` let an older apply finish last. `chainApply` now reads both when its turn comes. Heals (`heal()`, for the status RPC and agent opens) check `needsApply` outside the queue first and share one queued heal, so a call with nothing to rewrite never waits behind other applies; a test shows the queued version taking 924 ms for a status call behind five agent opens.
+- **Two configured installs fought.** Every heal removed managed entries under IDs the install did not use, which includes another install's. Heals now remove none (legacy-marker entries still go), a save names the IDs it replaced (`applyRpc` `renamed`), and only the Apply button sweeps everything (`sweep`).
+- **The launch hook could block every agent.** It read the settings and Paseo's config before knowing the provider was the plugin's, and Paseo refuses an agent when a waiting hook throws. It now returns early for any other provider ID and catches a settings read error; for its own IDs an error still propagates.
+- **A stalled token response blocked sign-in** until a reload: the timeout ended when the headers arrived. It now covers the body, as does the models.dev read.
+- **Saved values reached provider configs unchecked.** `plan` requires a valid `PROJECT_ID`; `modelsFor` and discovery keep only `MODEL_ID`s.
+- **Half-typed project and region were saved.** A valid prefix of a project ID can be another real project, so project and region now save only on Use, Discover, or leaving the screen (`fromDraft(..., { place })`, `placeEdited`), and a region must match `LOCATION`.
+- **The screen's own save remounted every input**, dropping a trailing space and the focus. `refreshDraft` keeps text that saves as the stored value, and a real change elsewhere replaces only that field through `SettingsInputHandle.replaceText` (a remount only if a handle is missing).
+- Also on the screen: families switched on after the last Discover are named as not discovered yet; "Offered in" counts only enabled harnesses; a lasting save failure keeps Paseo's reason (`reload()` clears `saveError`) and is retried only when the settings revision changes, never in a loop, with failed switch changes kept and sent again (`failedChanges`); 401 and 5xx probe results count as not checked, without a doubled prefix; theme thumb colours on the raw `Switch`; an iOS announcement for save errors; errors for empty names and commands and for a provider ID the other harness still holds.
+- Release workflow: the npm install and tests run in a read-only `verify` job; `publish`, which holds `contents: write`, `id-token` and `attestations`, installs nothing.
+- Docs: limits added to README and OVERVIEW, the pending-registry-submission steps, the README install tag (now tested), attestation verification, runbook fixes (enable a disabled plugin, `chmod 600` after the jq rewrite, no token printed), and fenced blocks without placeholders.
+
 ## Known limitations
 
 - A per-agent `providerOptions.settings` on a model without fast mode still replaces the layer inside Paseo itself.
+- A provider ID is still autosaved once it is valid, so a pause while renaming can briefly create the intermediate provider.
+- Two configured installs of the plugin with different provider IDs no longer remove each other automatically, but the Apply button of either still sweeps the other's entries. Paseo does not tell a plugin its own install ID, so entries cannot be tagged per install without extra persisted state.
+- A rewrite that has to remove an entry first leaves it absent for the moment between two patches.
 - Claude Code's per-model region variables (`VERTEX_REGION_CLAUDE_5_5_SONNET`, `VERTEX_REGION_CLAUDE_4_0_OPUS`, ...) are not pinned. They come from a table inside Claude Code that changes between versions. With the host pinned they change only the location in that model's request path; the global host answered such a request with HTTP 501, a regional host is untested. The project stays the configured one.
 - Claude Code's managed settings (enforced by an administrator) rank above the layer and can still route agents elsewhere.
 - A Private Service Connect endpoint in `ANTHROPIC_VERTEX_BASE_URL` is replaced by the public host.

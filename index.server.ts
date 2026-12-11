@@ -1,11 +1,11 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { applyRpc, discoverRpc, type DiscoveryResult, statusRpc } from "./shared/rpc";
 import { REGION, vertexSettings, type VertexSettings } from "./shared/settings";
-import { apply, isManaged, knownProviderIds, needsApply, providerEntries, targetStates } from "./server/apply";
+import { apply, hasProject, isManaged, knownProviderIds, needsApply, providerEntries, type Sweep, targetStates } from "./server/apply";
 import { TARGETS } from "./server/targets";
 import { modelsFor, options } from "./server/targets/types";
 import { PROJECT_ID } from "./shared/draft";
-import { FAMILIES, type Publisher } from "./shared/families";
+import { FAMILIES, MODEL_ID, type Publisher } from "./shared/families";
 import { accessToken, listCatalog, listPartnerModels, probeAll } from "./server/gcp";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -64,7 +64,7 @@ export default function contribute(server: PluginServerContext) {
         }),
       );
       const found = await withDeadline(listing, deadline, "Listing the Model Garden catalogs");
-      const ids = [...new Set(found.flat())];
+      const ids = [...new Set(found.flat())].filter((id) => MODEL_ID.test(id));
       const models = await probeAll(project, region, ids, deadline);
       lastDiscovery = { project, region, families, at: new Date().toISOString(), credentials: creds.source, models };
       return { ok: true, credentials: creds.source, notes, models };
@@ -73,48 +73,81 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  /** Run apply after any apply already running, so two never interleave. */
-  function chainApply(paseo: PaseoApi, values: VertexSettings, known: Set<string> | null) {
+  /**
+   * Run an apply after any apply already running, so two never interleave. The settings and the
+   * daemon's provider list are read when its turn comes, not when it was asked for: a queued
+   * apply then writes the newest settings, and sees the config the previous one left.
+   * A heal (`heal: true`) is the automatic rewrite of stale providers: it needs a saved project,
+   * runs only if something differs, and removes no provider under an unused ID.
+   */
+  function chainApply(paseo: PaseoApi, opts: { heal: boolean; sweep: Sweep }) {
     const run = applyChain.then(async () => {
-      const result = await apply(paseo, values, known);
+      const values = await saved();
+      const known = await knownProviderIds(paseo);
+      if (opts.heal && (!hasProject(values) || !(await needsApply(paseo, values, known, opts.sweep)))) return { values, known, result: null };
+      const result = await apply(paseo, values, known, opts.sweep);
       lastApply = result.notes;
-      return result;
+      return { values, known, result };
     });
     applyChain = run.catch(() => undefined);
     return run;
   }
 
-  server.handle(applyRpc, async (_input, { paseo }) => {
+  /**
+   * The automatic rewrite of stale providers, for the status RPC and agent opens. It checks
+   * outside the queue first, so a call with nothing to rewrite never waits behind other applies
+   * or behind each other's provider-list lookups, and a heal already in progress is shared.
+   */
+  let healing: ReturnType<typeof chainApply> | null = null;
+  async function heal(paseo: PaseoApi): Promise<{ values: VertexSettings; known: Set<string> | null }> {
     const values = await saved();
     const known = await knownProviderIds(paseo);
-    const result = await chainApply(paseo, values, known);
-    return { ...result, targets: await targetStates(paseo, values, known) };
+    if (!hasProject(values) || !(await needsApply(paseo, values, known, []))) return { values, known };
+    healing ??= chainApply(paseo, { heal: true, sweep: [] }).finally(() => {
+      healing = null;
+    });
+    const done = await healing;
+    return { values: done.values, known: done.known };
+  }
+
+  server.handle(applyRpc, async ({ renamed, sweep }, { paseo }) => {
+    const { values, known, result } = await chainApply(paseo, { heal: false, sweep: sweep ? "all" : (renamed ?? []) });
+    return { ok: result?.ok ?? true, notes: result?.notes ?? [], targets: await targetStates(paseo, values, known) };
   });
 
   // Launch-time variables each target needs (Target.launchEnv): OpenCode's inline config, which
   // its provider env cannot carry, and for Claude Code the variables it reads before its
   // settings apply. Only for a provider this plugin wrote: a user's own provider with the same
   // ID is left alone.
+  //
+  // The hook runs for every agent Paseo opens, and Paseo refuses to open an agent when a hook
+  // throws. So an agent on any other provider returns before anything that can fail, and a
+  // failure to read this plugin's settings never blocks it. For the plugin's own provider IDs an
+  // error does propagate: an agent there must not start without its launch variables.
   server.addHook("agent.open.before", async ({ request }, { paseo }) => {
-    const state = await settings.read();
-    if (state.status !== "ready") return undefined;
-    const s = state.values;
+    let s: VertexSettings;
+    try {
+      const state = await settings.read();
+      if (state.status !== "ready") return undefined;
+      s = state.values;
+    } catch {
+      return undefined;
+    }
+    if (!TARGETS.some((t) => options(s, t).providerId === request.provider)) return undefined;
     const entry = (await providerEntries(paseo))[request.provider];
     if (!isManaged(entry)) return undefined;
-    // An agent opens on one of the plugin's providers: if that entry was written by an older
-    // version (or edited by hand), rewrite it in the background for the next launch. Not awaited,
-    // so an agent launch never waits on it. Only with a project saved: an install that was never
-    // set up (a second copy under another ID, say) would otherwise plan "no project set" and
-    // remove the providers the configured copy wrote. Clearing the project on purpose removes
-    // them through the save, not here.
-    if (s.project) {
-      void (async () => {
-        const known = await knownProviderIds(paseo);
-        if (known && (await needsApply(paseo, s, known))) await chainApply(paseo, s, known);
-      })().catch(() => undefined);
+    // If the entry was written by an older version (or edited by hand), rewrite it in the
+    // background for the next launch; an agent launch never waits on it. Only with a project
+    // saved: an install that was never set up (a second copy under another ID, say) would
+    // otherwise plan "no project set" and remove the providers the configured copy wrote.
+    // Clearing the project on purpose removes them through the save, not here.
+    if (hasProject(s)) {
+      void heal(paseo).catch((e) =>
+        console.warn(`vertex-ai: rewriting the providers failed: ${e instanceof Error ? e.message : String(e)}`),
+      );
     }
     const target = TARGETS.find((t) => t.launchEnv && options(s, t).enabled && options(s, t).providerId === request.provider);
-    if (!target?.launchEnv || !s.project) return undefined;
+    if (!target?.launchEnv || !hasProject(s)) return undefined;
     // An ID two harnesses share belongs to neither; apply leaves it alone, and so does the hook.
     if (TARGETS.filter((t) => options(s, t).providerId === request.provider).length > 1) return undefined;
     return { ...request, env: { ...request.env, ...target.launchEnv(s, modelsFor(s, target)) } };
@@ -124,9 +157,7 @@ export default function contribute(server: PluginServerContext) {
   // what this version would write (after an upgrade, for example), they are rewritten first;
   // only with a project saved, for the same reason as in the launch hook.
   server.handle(statusRpc, async (_input, { paseo }) => {
-    const values = await saved();
-    const known = await knownProviderIds(paseo);
-    if (values.project && (await needsApply(paseo, values, known))) await chainApply(paseo, values, known);
+    const { values, known } = await heal(paseo);
     return { targets: await targetStates(paseo, values, known), lastApply, discovery: lastDiscovery };
   });
 

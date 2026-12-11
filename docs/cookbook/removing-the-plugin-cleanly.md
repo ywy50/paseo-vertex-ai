@@ -31,6 +31,12 @@ Delete every provider whose description starts with either marker, the current o
 jq 'if .agents.providers then .agents.providers |= with_entries(select(((.value.description // "") | tostring) as $d | ["Managed by the vertex-ai Paseo plugin", "Managed by the paseo-vertex-models plugin"] | any(. as $m | $d == $m or ($d | startswith($m + ". "))) | not)) else . end' ~/.paseo/config.json > ~/.paseo/config.json.new && mv ~/.paseo/config.json.new ~/.paseo/config.json
 ```
 
+The new file is created with your default permissions. The config can hold secrets in provider `env` blocks, so make it readable by you only again:
+
+```bash
+chmod 600 ~/.paseo/config.json
+```
+
 Apply the change without restarting the daemon:
 
 ```bash

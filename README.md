@@ -15,19 +15,19 @@ Plugins must be enabled on the daemon first: **Settings → Plugins → Enable p
 Install a released version from GitHub. Replace the tag with the release you want:
 
 ```bash
-paseo plugin install github:ywy50/paseo-vertex-ai --ref v0.1.2
+paseo plugin install github:ywy50/paseo-vertex-ai --ref v0.1.3
 ```
 
-Or, to work on the plugin, install it from a checkout:
+Or, to work on the plugin, install it from a checkout. Run this inside the checkout:
 
 ```bash
-paseo plugin install /absolute/path/to/paseo-vertex-ai
+paseo plugin install "$PWD"
 ```
 
 Then, in Paseo:
 
 1. Choose **Vertex AI** in the sidebar. **Settings → Plugins** (the cog) and **Vertex AI (Gemini Platform) settings** in the Command Center open the same screen.
-2. Enter the **Project ID** and **Region** (`global` works for most projects).
+2. Enter the **Project ID** and **Region** (`global` works for most projects). They take effect when you press **Discover** or **Use**, or leave the screen; never while you are still typing.
 3. In **Discover models**, pick the families to look for (the chips; a group name switches the whole group), then choose **Discover**.
 4. Switch on the models to offer. They move up into **Offered models**, which lists what is live in Paseo.
 5. Pick **Claude (Vertex)** or **OpenCode (Vertex)** as the provider for a new agent, with a model such as `vertex-claude-sonnet-5-5` or `vertex-gemini-4-argon`.
@@ -76,7 +76,7 @@ Each selected model goes to every harness that can run it.
 
 ### Claude Code
 
-The Claude Code provider looks like this:
+The Claude Code provider looks like this, with the settings layer shortened (the full layer is in the table below):
 
 ```json
 {
@@ -84,7 +84,7 @@ The Claude Code provider looks like this:
   "label": "Claude (Vertex)",
   "description": "Managed by the vertex-ai Paseo plugin. Vertex AI, project my-project, region global.",
   "command": ["claude"],
-  "options": { "extraArgs": { "settings": "{\"env\":{\"CLAUDE_CODE_USE_VERTEX\":\"1\", ...}, \"modelOverrides\":{...}}" } },
+  "options": { "extraArgs": { "settings": "{\"env\":{\"CLAUDE_CODE_USE_VERTEX\":\"1\"},\"modelOverrides\":{\"claude-sonnet-5-5\":\"claude-sonnet-5-5\"}}" } },
   "models": [{ "id": "claude-sonnet-5-5", "label": "vertex-claude-sonnet-5-5", "isDefault": true }]
 }
 ```
@@ -171,6 +171,8 @@ What still applies:
 - Claude Code's per-model region variables, such as `VERTEX_REGION_CLAUDE_5_5_SONNET`, are not pinned: their names change between Claude Code versions. With the host pinned, such a variable changes only the location in the request for that one model. On the global host that request fails (HTTP 501); the project stays the configured one.
 - The calls go to Google's public Vertex hosts. A Private Service Connect endpoint set in `ANTHROPIC_VERTEX_BASE_URL` is replaced.
 - A network proxy (`HTTPS_PROXY` and the like) still carries the calls; they keep their destination.
+- A per-agent `providerOptions.settings` on a model without fast mode replaces the layer inside Paseo itself, and that agent then runs on the user's normal Claude Code setup.
+- Partner models in the `us` and `eu` locations are untested: OpenCode builds their URLs with `<location>-aiplatform.googleapis.com`, which is not Google's multi-region host.
 
 ### Discovery
 
@@ -203,7 +205,7 @@ The server side reads Application Default Credentials itself: `GOOGLE_APPLICATIO
 
 ### Applying changes
 
-The screen has no Save buttons. Switches save at once and text fields about a second after typing pauses. An empty or invalid field keeps its saved value, so a half-typed entry never reaches Paseo; that also means the project cannot be cleared from the screen, only replaced. Saves run through one queue, and each builds its document from the latest saved settings when it runs, so a slow Discover or quick clicks never write back stale values. A save writes only the fields edited on this screen, so a change made on another device to a field not touched here is never written back; when nothing is waiting to be saved, the fields reload with it. Typing not yet saved when the screen closes is saved then.
+The screen has no Save buttons. Switches save at once and most text fields about a second after typing pauses. An empty or invalid field keeps its saved value and shows why. The project and region are the exception: a valid prefix of a project ID can be another real project ("acme-dev" while typing "acme-dev-sandbox"), so they are used only when you press **Use** or **Discover**, or leave the screen, and a region must be a complete location (`global`, `us`, `eu`, or a region such as `us-east5`). The project cannot be cleared from the screen, only replaced. A provider ID is still saved once it is valid, so a pause while renaming one can briefly create the intermediate provider. Saves run through one queue, and each builds its document from the latest saved settings when it runs, so a slow Discover or quick clicks never write back stale values. A save writes only the fields edited on this screen, so a change made on another device to a field not touched here is never written back; when nothing is waiting to be saved, the fields reload with it. Typing not yet saved when the screen closes is saved then.
 
 Every save calls the plugin's `vertex.apply` RPC, which writes the providers through the Paseo SDK's `config.patch`. Applies run one at a time, and the daemon applies each at once, with no restart. Opening the settings screen, or opening an agent on one of the plugin's providers, also checks whether the providers in Paseo's config still match what this version would write, and rewrites them if not, so an upgrade takes effect without a save. The plugin never creates a provider while Paseo cannot list its providers, because the ID might belong to another plugin. Turning a harness off, or deselecting every model that harness can run, removes its provider.
 
@@ -262,14 +264,14 @@ paseo plugin logs vertex-ai
 
 ## Releasing
 
-Releases are tag-driven, the same way as the Claude Auth Switch plugin: bump the version, move the changelog's **Unreleased** notes into a version section, push, then tag. The release workflow checks, packages and publishes it. The steps are in [docs/releasing.md](docs/releasing.md).
+Releases are tag-driven, the same way as the [Claude Auth Switch plugin](https://github.com/ywy50/paseo-claude-auth-switch): bump the version, move the changelog's **Unreleased** notes into a version section, push, then tag. The release workflow checks, packages and publishes it. The steps are in [docs/releasing.md](docs/releasing.md).
 
 ## Layout
 
 | Path | Is |
 |---|---|
 | `index.server.ts` | Server entry: settings document, the three RPCs, the `agent.open.before` hook |
-| `server/gcp.ts` | Credentials, Model Garden catalogs, probes for Claude and Gemini |
+| `server/gcp.ts` | Credentials, Model Garden catalogs and models.dev, probes for Claude, Gemini and partner models |
 | `server/apply.ts` | Writes and removes the providers through `config.patch` |
 | `server/targets/` | One file per harness |
 | `index.client.tsx`, `client/settings-screen.tsx` | The settings screen, a sidebar row and a Command Center item that open it |

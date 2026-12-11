@@ -2,11 +2,22 @@
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-11
+
+- The project and region take effect when you press Use or Discover, or leave the settings screen, never after a pause in typing: a valid prefix of a project ID can be another real project. A region must be a complete location, and an invalid one says so.
+- Fix a provider entry keeping keys the plugin no longer writes, such as a removed base option or an `env` block added by hand: Paseo merges config changes, so such entries are now removed and written whole. Settings Paseo itself stores on the provider (switched off, shown models) and its metadata settings that name the provider are kept.
+- Fix a save made while another was still writing the providers finishing first and leaving older settings live.
+- Fix a second configured install of the plugin removing this one's providers on every automatic rewrite.
+- Fix the plugin's launch hook blocking agents on every other provider when its settings or Paseo's config could not be read.
+- Fix a stalled Google sign-in response blocking Discover until the plugin was reloaded.
+- A saved project or model ID that is not a plain ID is never written into a provider.
+- The settings screen no longer resets the text fields after its own saves, says which families were not discovered yet, shows a model as offered only when its harness is switched on, keeps the reason when a save keeps failing, and counts models not checked separately from failures.
+
 ## [0.1.2] - 2026-12-10
 
 - Fix OpenCode (Vertex) sending Claude requests to another Google Cloud project when the Paseo daemon's environment sets `GOOGLE_CLOUD_LOCATION` to `us` or `eu`: OpenCode then built the request URL from `GOOGLE_CLOUD_PROJECT`. The plugin now sets the URL from the configured project.
 - Fix OpenCode (Vertex) billing Gemini requests to the project of an API key when `GOOGLE_VERTEX_API_KEY` is set in the daemon's environment.
-- Fix Claude (Vertex) agents leaving Vertex when another Claude Code provider (Bedrock, Foundry, the Cloud gateway and others), `ANTHROPIC_VERTEX_BASE_URL`, `ANTHROPIC_UNIX_SOCKET` or a host-managed provider marker is set in the daemon's environment or in your own Claude Code settings.
+- Fix Claude (Vertex) agents leaving Vertex when another Claude Code provider (Bedrock, Foundry, Claude Code's gateway mode and others), `ANTHROPIC_VERTEX_BASE_URL`, `ANTHROPIC_UNIX_SOCKET` or a host-managed provider marker is set in the daemon's environment or in your own Claude Code settings.
 - Fix Claude (Vertex) failing to authenticate when your own Claude Code settings skip Google authentication for a Vertex gateway.
 - Use the correct hosts for the `us` and `eu` multi-regions.
 - Fix typing being lost when the settings screen closes while another save is still running.

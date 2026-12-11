@@ -50,6 +50,13 @@ export const DEFAULT_FAMILIES = ["claude-opus", "claude-sonnet", "claude-haiku",
 /** Model Garden publishers whose catalogs can list partner models. */
 export const MAAS_PUBLISHERS = ["deepseek-ai", "xai", "meta", "mistralai", "zai-org", "openai", "qwen"];
 
+/**
+ * What a model ID may look like before it goes into a request URL or a provider config: one
+ * name, or "publisher/name" for partner models, each starting with a letter or digit. A catalog
+ * or models.dev entry such as "a/../../projects/other/b" can therefore never change the path.
+ */
+export const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._@-]*(?:\/[A-Za-z0-9][A-Za-z0-9._@-]*)?$/;
+
 export function publisherOf(modelId: string): Publisher | null {
   if (modelId.startsWith("claude-")) return "anthropic";
   if (modelId.startsWith("gemini-")) return "google";

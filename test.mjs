@@ -18,23 +18,72 @@ import { join } from "node:path";
 const settings = (over = {}) => vertexSettingsSchema.parse({ project: "demo-project", ...over });
 
 /** A stand-in for the Paseo SDK's config API: get() and patch() on an in-memory providers map. */
-function fakePaseo(providers = {}) {
-  const state = { providers: structuredClone(providers), patches: [] };
+// Paseo 0.19.3 merges a config patch into what is there: nested objects key by key, arrays and
+// other values replaced, null stored as null. Removing a provider also drops the
+// metadataGeneration entries that name it.
+const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+function deepMerge(base, patch) {
+  if (!isObject(base) || !isObject(patch)) return structuredClone(patch);
+  const out = { ...base };
+  for (const [k, v] of Object.entries(patch)) out[k] = deepMerge(base[k], v);
+  return out;
+}
+
+function fakePaseo(providers = {}, extra = {}) {
+  const state = { providers: structuredClone(providers), metadataGeneration: extra.metadataGeneration, patches: [] };
+  const config = () => ({
+    providers: structuredClone(state.providers),
+    ...(state.metadataGeneration === undefined ? {} : { metadataGeneration: structuredClone(state.metadataGeneration) }),
+  });
+  let lists = 0;
   return {
     state,
-    // The daemon's provider list, as providers.listAvailable answers it.
-    providers: { listAvailable: async () => ({ providers: [], fetchedAt: "", requestId: "r" }) },
+    // The daemon's provider list, as providers.listAvailable answers it; extra.listDelays gives
+    // each call's delay in ms, in order.
+    providers: {
+      listAvailable: async () => {
+        const delay = extra.listDelays?.[lists++] ?? extra.listDelay ?? 0;
+        if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+        return { providers: [], fetchedAt: "", requestId: "r" };
+      },
+    },
     config: {
-      get: async () => ({ requestId: "r", config: { providers: structuredClone(state.providers) } }),
+      get: async () => {
+        if (extra.failGet) throw new Error("config read failed");
+        return { requestId: "r", config: config() };
+      },
       patch: async (patch) => {
+        if (extra.failPatch?.(patch, state.patches.length)) throw new Error("refused");
         state.patches.push(patch);
-        for (const [id, entry] of Object.entries(patch.providers ?? {})) state.providers[id] = entry;
-        for (const id of patch.removeProviders ?? []) delete state.providers[id];
-        return { requestId: "r", config: { providers: structuredClone(state.providers) } };
+        for (const [id, entry] of Object.entries(patch.providers ?? {})) state.providers[id] = deepMerge(state.providers[id], entry);
+        if (patch.metadataGeneration !== undefined) state.metadataGeneration = deepMerge(state.metadataGeneration, patch.metadataGeneration);
+        for (const id of patch.removeProviders ?? []) {
+          delete state.providers[id];
+          if (Array.isArray(state.metadataGeneration?.providers)) {
+            state.metadataGeneration = { ...state.metadataGeneration, providers: state.metadataGeneration.providers.filter((p) => p.provider !== id) };
+          }
+        }
+        return { requestId: "r", config: config() };
       },
     },
   };
 }
+
+/** Register the plugin against fake host APIs; `read` answers settings.read(). */
+function plugin(read) {
+  const hooks = {};
+  const handlers = new Map();
+  contribute({
+    registerSettings: () => ({ read, subscribe: () => () => {} }),
+    handle: (contract, handler) => handlers.set(contract, handler),
+    addHook: (name, handler) => {
+      hooks[name] = handler;
+      return () => {};
+    },
+  });
+  return { hooks, handlers };
+}
+const ready = (values) => async () => ({ status: "ready", revision: "1", values });
 
 test("model IDs map to their publisher, family and endpoint model", () => {
   assert.equal(publisherOf("claude-sonnet-5-5"), "anthropic");
@@ -84,6 +133,16 @@ test("Claude Code gets Vertex mode, aliases for every family, and identity overr
   assert.equal(layer.env.ANTHROPIC_DEFAULT_SONNET_MODEL, "claude-sonnet-5-5");
   // Nothing in the environment or the user's settings can route the agent elsewhere: Claude Code
   // checks other providers before Vertex and takes the Vertex host from ANTHROPIC_VERTEX_BASE_URL.
+  // The list itself is pinned, so a switch dropped from OTHER_ROUTES fails here.
+  assert.deepEqual([...OTHER_ROUTES], [
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "ANTHROPIC_UNIX_SOCKET",
+  ]);
   for (const name of OTHER_ROUTES) assert.equal(layer.env[name], "", `${name} is switched off`);
   assert.equal(layer.env.ANTHROPIC_VERTEX_BASE_URL, "https://aiplatform.googleapis.com/v1");
   assert.equal(claudeSettingsLayer(settings({ region: "eu", models }), models).env.ANTHROPIC_VERTEX_BASE_URL, "https://aiplatform.eu.rep.googleapis.com/v1");
@@ -234,7 +293,7 @@ test("a draft that would give two harnesses one provider ID keeps both saved IDs
   assert.equal(fromDraft(values, region).region, "us-east5");
   const builtIn = touch(draftOf(values), "claude.providerId");
   builtIn.targets.claude.providerId = "claude";
-  assert.equal(fromDraft(values, builtIn).targets.claude.providerId, "claude-vertex", "a built-in provider ID is never taken");
+  assert.equal(fromDraft(values, builtIn).targets.claude.providerId, "claude-vertex", "a built-in provider ID is never saved");
 });
 
 test("apply leaves a shared provider ID alone, whatever each harness wants", async () => {
@@ -505,7 +564,7 @@ test("after a save, rejected or half-typed fields stay marked as edited", async 
   d.project = "my-p";
   d.modelLabel = "vertex-{id}";
   d.targets.claude.label = "";
-  assert.deepEqual(stillTouched(d, values), ["project", "claude.label"], "the saved label text is settled; the rest is not");
+  assert.deepEqual(stillTouched(d, values), ["project", "claude.label"], "the saved modelLabel text is settled; the half-typed project and emptied label are not");
 });
 
 test("Vertex hosts follow Google's SDKs, multi-regions included", async () => {
@@ -547,4 +606,168 @@ test("the save queue uses the newest cached settings, falling back to the screen
   assert.equal(out.values.region, "global", "defaults filled in");
   assert.equal(newestSettings(undefined, fallback), fallback);
   assert.equal(newestSettings({ revision: "r3", values: { families: "not an array" } }, fallback), fallback);
+});
+
+test("a rewrite drops keys the new entry no longer has, and keeps metadataGeneration", async () => {
+  const s = settings({ models: ["claude-haiku-5-5"], targets: { opencode: { enabled: false } } });
+  const fresh = fakePaseo();
+  await apply(fresh, s);
+  const wanted = structuredClone(fresh.state.providers["claude-vertex"]);
+  // The same entry with a hand-added env block and a base option the user has since removed.
+  const stale = { ...structuredClone(wanted), env: { CLAUDE_CODE_USE_BEDROCK: "1" } };
+  stale.options = { ...stale.options, sandbox: { enabled: true } };
+  const metadataGeneration = { providers: [{ provider: "claude-vertex", model: "claude-haiku-5-5" }], instructions: "keep" };
+  const paseo = fakePaseo({ "claude-vertex": stale }, { metadataGeneration });
+  assert.equal(await needsApply(paseo, s), true);
+  assert.equal((await apply(paseo, s)).ok, true);
+  assert.deepEqual(paseo.state.providers["claude-vertex"], wanted, "no env, no sandbox");
+  assert.deepEqual(paseo.state.metadataGeneration, metadataGeneration, "put back after the removal");
+  assert.equal(await needsApply(paseo, s), false, "no endless rewrites");
+  // An entry that only lacks keys is patched in place, without a removal.
+  const plain = fakePaseo({ "claude-vertex": { ...structuredClone(wanted), models: [] } });
+  await apply(plain, s);
+  assert.equal(plain.state.patches.length, 1);
+  assert.equal(plain.state.patches[0].removeProviders, undefined);
+});
+
+test("the automatic rewrites never remove another install's providers", async () => {
+  const s = settings({ models: ["claude-haiku-5-5"], targets: { opencode: { enabled: false } } });
+  const other = { extends: "claude", label: "Claude (Vertex dev)", description: `${MANAGED_MARKER}. Vertex AI, project other-project, region global.` };
+  const legacy = { extends: "claude", description: `${OLD_MARKER}. x` };
+  const paseo = fakePaseo({ "claude-vertex-dev": other, "old-vertex": legacy });
+  const { handlers } = plugin(ready(s));
+  const { statusRpc, applyRpc } = await import("./shared/rpc.ts");
+  await handlers.get(statusRpc)({}, { paseo });
+  assert.ok(paseo.state.providers["claude-vertex"], "its own provider is written");
+  assert.deepEqual(paseo.state.providers["claude-vertex-dev"], other, "the other install's provider stays");
+  assert.equal(paseo.state.providers["old-vertex"], undefined, "a legacy entry is still removed");
+  await handlers.get(applyRpc)({ renamed: ["claude-vertex-dev"] }, { paseo });
+  assert.equal(paseo.state.providers["claude-vertex-dev"], undefined, "a save removes the ID it replaced");
+  const swept = fakePaseo({ "claude-vertex-dev": other });
+  await handlers.get(applyRpc)({ sweep: true }, { paseo: swept });
+  assert.equal(swept.state.providers["claude-vertex-dev"], undefined, "the Apply button sweeps");
+});
+
+test("queued applies write the newest settings, whatever order their reads finish in", async () => {
+  const { applyRpc } = await import("./shared/rpc.ts");
+  let current = settings({ models: ["claude-opus-5-5"], targets: { opencode: { enabled: false } } });
+  const { handlers } = plugin(async () => ({ status: "ready", revision: "1", values: current }));
+  // The first apply's provider list is slow; the user saves again meanwhile.
+  const paseo = fakePaseo({}, { listDelays: [60, 0] });
+  const first = handlers.get(applyRpc)({}, { paseo });
+  current = settings({ models: ["claude-haiku-5-5"], targets: { opencode: { enabled: false } } });
+  const second = handlers.get(applyRpc)({}, { paseo });
+  await Promise.all([first, second]);
+  assert.deepEqual(paseo.state.providers["claude-vertex"].models.map((m) => m.id), ["claude-haiku-5-5"]);
+});
+
+test("the launch hook never blocks an agent on another provider", async () => {
+  const s = settings({ models: ["claude-haiku-5-5"] });
+  const broken = plugin(async () => {
+    throw new Error("settings unreadable");
+  });
+  assert.equal(await broken.hooks["agent.open.before"]({ request: { provider: "codex", env: {} } }, { paseo: fakePaseo() }), undefined);
+  const { hooks } = plugin(ready(s));
+  const failing = fakePaseo({}, { failGet: true });
+  assert.equal(await hooks["agent.open.before"]({ request: { provider: "codex", env: {} } }, { paseo: failing }), undefined, "no config read for others");
+  await assert.rejects(hooks["agent.open.before"]({ request: { provider: "claude-vertex", env: {} } }, { paseo: failing }), "its own agents do not start without their launch variables");
+});
+
+test("an invalid saved project or model ID never reaches a provider", async () => {
+  const bad = settings({ project: "projects/other-project", models: ["claude-haiku-5-5"] });
+  const paseo = fakePaseo({ "claude-vertex": { extends: "claude", description: `${MANAGED_MARKER}. x` } });
+  const result = await apply(paseo, bad);
+  assert.equal(paseo.state.providers["claude-vertex"], undefined, "removed, never written for that project");
+  assert.ok(result.notes.some((n) => n.includes("no valid project")));
+  const s = settings({ models: ["claude-haiku-5-5", "claude-x/../../projects/other/models/y"] });
+  const clean = fakePaseo();
+  await apply(clean, s);
+  assert.deepEqual(clean.state.providers["claude-vertex"].models.map((m) => m.id), ["claude-haiku-5-5"]);
+  assert.ok(!JSON.stringify(clean.state.providers["opencode-vertex"]).includes(".."));
+});
+
+test("probes past the deadline are reported as not checked, once, and 403 and 429 are classified", async () => {
+  const { probeAll } = await import("./server/gcp.ts");
+  const out = await probeAll("demo-project", "global", ["claude-haiku-5-5"], Date.now());
+  assert.equal(out[0].kind, "error");
+  assert.equal(out[0].status, 0);
+  assert.equal(out[0].detail, "discovery ran out of time; discover fewer families");
+  assert.deepEqual(classify(403, { error: { message: "Permission denied on resource. More" } }), ["denied", "permission denied: Permission denied on resource"]);
+  assert.deepEqual(classify(429, {}), ["error", "quota or rate limit"]);
+});
+
+test("the project and region are saved only on purpose, and only as a real location", async () => {
+  const { LOCATION, placeEdited } = await import("./shared/draft.ts");
+  for (const ok of ["global", "us", "eu", "us-east5", "europe-west4", "northamerica-northeast1"]) assert.ok(LOCATION.test(ok), ok);
+  for (const half of ["u", "us-", "us-e", "us-east", "europe west4"]) assert.ok(!LOCATION.test(half), half);
+  const values = settings({ project: "acme-dev", region: "global" });
+  const d = draftOf(values);
+  d.project = "acme-dev-sandbox";
+  d.region = "us-east5";
+  d.touched = ["project", "region"];
+  // A pause while typing ("acme-dev" is a real project too) must not point the providers anywhere.
+  assert.equal(fromDraft(values, d, { place: false }).project, "acme-dev");
+  assert.equal(fromDraft(values, d, { place: false }).region, "global");
+  assert.equal(placeEdited(d, values), true);
+  assert.equal(fromDraft(values, d, { place: true }).project, "acme-dev-sandbox");
+  assert.equal(fromDraft(values, d, { place: true }).region, "us-east5");
+  d.region = "us-e";
+  assert.equal(fromDraft(values, d, { place: true }).region, "global", "a half-typed region is never used");
+  const done = draftOf(values);
+  done.region = " GLOBAL ";
+  done.touched = ["region"];
+  assert.equal(placeEdited(done, values), false, "text that saves as the stored value waits for nothing");
+});
+
+test("a re-sync keeps text that already saves as the stored value", () => {
+  const values = settings();
+  const d = draftOf(values);
+  d.targets.claude.label = `${values.targets.claude.label} `; // a trailing space while typing on
+  d.touched = [];
+  assert.equal(refreshDraft(d, values).targets.claude.label, `${values.targets.claude.label} `);
+  const elsewhere = settings({ targets: { claude: { label: "Renamed elsewhere" } } });
+  assert.equal(refreshDraft(d, elsewhere).targets.claude.label, "Renamed elsewhere", "a real change still arrives");
+});
+
+test("keys Paseo's own app writes into a provider survive every rewrite", async () => {
+  const s = settings({ models: ["claude-haiku-5-5"], targets: { opencode: { enabled: false } } });
+  const fresh = fakePaseo();
+  await apply(fresh, s);
+  const wanted = structuredClone(fresh.state.providers["claude-vertex"]);
+  // Switched off and trimmed in Paseo's settings, and stale (a hand-added env block).
+  const owned = { enabled: false, shownModels: ["claude-haiku-5-5"], paseoTools: { enabled: false } };
+  const paseo = fakePaseo({ "claude-vertex": { ...structuredClone(wanted), ...owned, env: { X: "1" } } });
+  await apply(paseo, s);
+  assert.deepEqual(paseo.state.providers["claude-vertex"], { ...wanted, ...owned }, "Paseo's keys kept, env dropped");
+  assert.equal(await needsApply(paseo, s), false, "Paseo's keys alone never cause a rewrite");
+});
+
+test("a refused rewrite puts back the entry and metadataGeneration", async () => {
+  const s = settings({ models: ["claude-haiku-5-5"], targets: { opencode: { enabled: false } } });
+  const stale = { extends: "claude", label: "Claude (Vertex)", description: `${MANAGED_MARKER}. old`, env: { X: "1" } };
+  const metadataGeneration = { providers: [{ provider: "claude-vertex" }] };
+  // The removal goes through, the write after it is refused.
+  const paseo = fakePaseo({ "claude-vertex": stale }, { metadataGeneration, failPatch: (patch, n) => n === 1 && !!patch.providers?.["claude-vertex"]?.models });
+  const result = await apply(paseo, s);
+  assert.equal(result.ok, false);
+  assert.deepEqual(paseo.state.providers["claude-vertex"], stale);
+  assert.deepEqual(paseo.state.metadataGeneration, metadataGeneration);
+});
+
+test("agent opens and a status call with nothing to rewrite never queue behind each other", async () => {
+  const { statusRpc } = await import("./shared/rpc.ts");
+  const s = settings({ models: ["claude-haiku-5-5"], targets: { opencode: { enabled: false } } });
+  const written = fakePaseo();
+  await apply(written, s);
+  // Every provider-list lookup takes 150 ms; five agents open at once, then the screen asks.
+  const paseo = fakePaseo(written.state.providers, { listDelay: 150 });
+  const { hooks, handlers } = plugin(ready(s));
+  // The hooks return once their background rewrite check has started.
+  await Promise.all(Array.from({ length: 5 }, () => hooks["agent.open.before"]({ request: { provider: "claude-vertex", env: {} } }, { paseo })));
+  const started = Date.now();
+  await handlers.get(statusRpc)({}, { paseo });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 600, `status answered after ${elapsed} ms; behind five queued checks it takes 900 ms or more`);
+  await new Promise((resolve) => setTimeout(resolve, 200)); // let the background checks finish
+  assert.equal(paseo.state.patches.length, 0, "nothing rewritten");
 });
