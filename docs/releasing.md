@@ -77,6 +77,8 @@ After verifying the release archive, open [Paseo's live issue chooser](https://g
 3. Tick **Providers**. In the description, summarise the plugin, then the version, commit, test count and release checks, and name the earlier submission issue this one replaces.
 4. Comment on the earlier submission issue and on its review PR, pointing to the new issue.
 
+The bot reads the issue body by headings: a line `### Name`, or a line that is only words followed by a colon. In **Source** it takes the first word as the source and pins the commit from the `Commit:` line (v0.1.5's submission, getpaseo/plugins#5667, was pinned to its commit this way), so keep the URL first. Keep lines such as `Screenshots:` on their own out of the description; they would start a new section.
+
 For CLI submissions, list the upstream templates at release time. This reads the registry repository's current default branch and prints links to the files it contains.
 
 ```bash
