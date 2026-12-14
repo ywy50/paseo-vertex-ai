@@ -102,6 +102,13 @@ Three independent reviews (server, settings screen, docs and release) after 0.1.
 - Release workflow: the npm install and tests run in a read-only `verify` job; `publish`, which holds `contents: write`, `id-token` and `attestations`, installs nothing.
 - Docs: limits added to README and OVERVIEW, the pending-registry-submission steps, the README install tag (now tested), attestation verification, runbook fixes (enable a disabled plugin, `chmod 600` after the jq rewrite, no token printed), and fenced blocks without placeholders.
 
+### Release 0.1.4 (2026-12-14): effort levels for OpenCode (Vertex)
+
+- Paseo shows an effort picker for a model with `thinkingOptions`; its config schema accepts them on provider `models` entries (`ProviderOverrideSchema` in @getpaseo/protocol). For its built-in OpenCode provider it reads them from OpenCode's variants and passes the chosen ID as OpenCode's `variant`: with `paseo run --provider opencode --thinking low|max`, OpenCode's message store (`~/.local/share/opencode/opencode.db`, table `message`) recorded `variant` low and max, with 0 and 224 reasoning tokens.
+- The plugin's static model list had no `thinkingOptions`. `server/opencode-variants.ts` now runs `<opencode command> models --verbose` with the plugin's `OPENCODE_CONFIG_CONTENT` (about 1.2 s for every provider's models), parses each model's variants (disabled ones left out), caches them for an hour or until an unknown model is asked for (failures for five minutes), and the OpenCode target writes "default" plus those variants per model. With OpenCode 1.19.5: Claude 5.5 low to max, Gemini 4 low to xhigh, Gemini 3.5 Flash minimal to high, DeepSeek V4.1 Flash low to max, GLM 5.2 high and max, Grok 4.20 reasoning none.
+- Through `opencode-vertex` (its dedicated server): Default recorded no variant and 0 reasoning tokens, Low recorded `low` and 0, Max recorded `max` and 216, Gemini 4 Neon High recorded `high` and 2237.
+- Tests never run OpenCode: `contribute` takes an optional `listVariants` for them.
+
 ## Known limitations
 
 - A per-agent `providerOptions.settings` on a model without fast mode still replaces the layer inside Paseo itself.

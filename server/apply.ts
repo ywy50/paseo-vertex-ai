@@ -9,6 +9,7 @@ import type { VertexSettings } from "../shared/settings";
 import { TARGETS } from "./targets";
 import { BUILT_IN_PROVIDER_IDS, PROJECT_ID } from "../shared/draft";
 import type { TargetState } from "../shared/rpc";
+import type { Variants } from "./opencode-variants";
 import { LEGACY_MARKERS, OWNERSHIP_MARKERS, modelsFor, options } from "./targets/types";
 
 type ProviderEntry = Record<string, unknown>;
@@ -146,6 +147,7 @@ function plan(
   taken: Set<string>,
   knownOk: boolean,
   sweep: Sweep,
+  variants: Variants | null = null,
 ): Plan {
   const notes: string[] = [];
   const patch: Record<string, ProviderEntry> = {};
@@ -196,7 +198,7 @@ function plan(
     // provider entry with its own options no longer inherits them.
     const baseOptions = current[t.base]?.options as Record<string, unknown> | undefined;
     const kept = existing ? Object.fromEntries(Object.entries(existing).filter(([k]) => !PLUGIN_KEYS.includes(k))) : {};
-    const entry = { ...kept, ...t.providerConfig(settings, models, baseOptions) };
+    const entry = { ...kept, ...t.providerConfig(settings, models, baseOptions, variants) };
     if (!existing || stableJson(existing) !== stableJson(entry)) patch[o.providerId] = entry;
     notes.push(`${t.name}: provider "${o.providerId}" (${o.label}) with ${models.join(", ")}.`);
   }
@@ -238,10 +240,11 @@ export async function needsApply(
   settings: VertexSettings,
   known?: Set<string> | null,
   sweep: Sweep = [],
+  variants: Variants | null = null,
 ): Promise<boolean> {
   const current = await providerEntries(paseo);
   const knownIds = known === undefined ? await knownProviderIds(paseo) : known;
-  const p = plan(settings, current, takenIds(current, knownIds), knownIds !== null, sweep);
+  const p = plan(settings, current, takenIds(current, knownIds), knownIds !== null, sweep, variants);
   return Object.keys(p.patch).length > 0 || p.remove.size > 0;
 }
 
@@ -252,11 +255,12 @@ export async function apply(
   settings: VertexSettings,
   known?: Set<string> | null,
   sweep: Sweep = "all",
+  variants: Variants | null = null,
 ): Promise<{ ok: boolean; notes: string[] }> {
   const config = await readConfig(paseo);
   const current = config.providers;
   const knownIds = known === undefined ? await knownProviderIds(paseo) : known;
-  const { patch, remove, notes } = plan(settings, current, takenIds(current, knownIds), knownIds !== null, sweep);
+  const { patch, remove, notes } = plan(settings, current, takenIds(current, knownIds), knownIds !== null, sweep, variants);
   if (Object.keys(patch).length === 0 && remove.size === 0) return { ok: true, notes };
   // An entry that would keep stale keys is removed first, then written whole. Removing a
   // provider also drops metadataGeneration entries that name it, so that block is put back.

@@ -69,18 +69,24 @@ function fakePaseo(providers = {}, extra = {}) {
   };
 }
 
+/** No OpenCode in tests: the variant lookup answers from `variants` (a Map) or with none. */
+const fakeVariants = (variants = null) => async () => ({ variants });
+
 /** Register the plugin against fake host APIs; `read` answers settings.read(). */
-function plugin(read) {
+function plugin(read, variants = null) {
   const hooks = {};
   const handlers = new Map();
-  contribute({
-    registerSettings: () => ({ read, subscribe: () => () => {} }),
-    handle: (contract, handler) => handlers.set(contract, handler),
-    addHook: (name, handler) => {
-      hooks[name] = handler;
-      return () => {};
+  contribute(
+    {
+      registerSettings: () => ({ read, subscribe: () => () => {} }),
+      handle: (contract, handler) => handlers.set(contract, handler),
+      addHook: (name, handler) => {
+        hooks[name] = handler;
+        return () => {};
+      },
     },
-  });
+    { listVariants: fakeVariants(variants) },
+  );
   return { hooks, handlers };
 }
 const ready = (values) => async () => ({ status: "ready", revision: "1", values });
@@ -320,11 +326,14 @@ test("apply leaves a shared provider ID alone, whatever each harness wants", asy
 test("the launch hook adds its variables only for this plugin's providers", async () => {
   const hooks = {};
   let saved = settings({ models: ["gemini-4-argon"] });
-  contribute({
-    registerSettings: () => ({ read: async () => ({ status: "ready", revision: "1", values: saved }), subscribe: () => () => {} }),
-    handle: () => {},
-    addHook: (name, handler) => { hooks[name] = handler; return () => {}; },
-  });
+  contribute(
+    {
+      registerSettings: () => ({ read: async () => ({ status: "ready", revision: "1", values: saved }), subscribe: () => () => {} }),
+      handle: () => {},
+      addHook: (name, handler) => { hooks[name] = handler; return () => {}; },
+    },
+    { listVariants: fakeVariants() },
+  );
   const request = { provider: "opencode-vertex", env: { KEEP: "1" } };
   const managed = fakePaseo({ "opencode-vertex": { description: `${MANAGED_MARKER}. x` } });
   const out = await hooks["agent.open.before"]({ request }, { paseo: managed });
@@ -352,11 +361,14 @@ test("an install with no project never rewrites or removes the providers another
   const { statusRpc } = await import("./shared/rpc.ts");
   const hooks = {};
   const handlers = new Map();
-  contribute({
-    registerSettings: () => ({ read: async () => ({ status: "ready", revision: "1", values: settings({ project: "" }) }), subscribe: () => () => {} }),
-    handle: (contract, handler) => handlers.set(contract, handler),
-    addHook: (name, handler) => { hooks[name] = handler; return () => {}; },
-  });
+  contribute(
+    {
+      registerSettings: () => ({ read: async () => ({ status: "ready", revision: "1", values: settings({ project: "" }) }), subscribe: () => () => {} }),
+      handle: (contract, handler) => handlers.set(contract, handler),
+      addHook: (name, handler) => { hooks[name] = handler; return () => {}; },
+    },
+    { listVariants: fakeVariants() },
+  );
   const entry = { extends: "claude", description: `${MANAGED_MARKER}. Vertex AI, project other-project, region global.` };
   const paseo = fakePaseo({ "claude-vertex": entry, "opencode-vertex": { ...entry, extends: "opencode" } });
   assert.equal(await hooks["agent.open.before"]({ request: { provider: "claude-vertex", env: {} } }, { paseo }), undefined);
@@ -770,4 +782,89 @@ test("agent opens and a status call with nothing to rewrite never queue behind e
   assert.ok(elapsed < 600, `status answered after ${elapsed} ms; behind five queued checks it takes 900 ms or more`);
   await new Promise((resolve) => setTimeout(resolve, 200)); // let the background checks finish
   assert.equal(paseo.state.patches.length, 0, "nothing rewritten");
+});
+
+test("OpenCode's variants are read from its model listing", async () => {
+  const { parseVariants } = await import("./server/opencode-variants.ts");
+  const listing = [
+    "google-vertex-anthropic/claude-sonnet-5-5@default",
+    "{",
+    '  "id": "claude-sonnet-5-5@default",',
+    '  "providerID": "google-vertex-anthropic",',
+    '  "variants": { "low": { "effort": "low" }, "max": { "effort": "max" }, "xhigh": { "disabled": true } }',
+    "}",
+    "some warning OpenCode printed",
+    "google-vertex/xai/grok-4.20-reasoning",
+    "{",
+    '  "id": "xai/grok-4.20-reasoning",',
+    '  "providerID": "google-vertex",',
+    '  "variants": {}',
+    "}",
+    "{ not json",
+  ].join("\n");
+  const variants = parseVariants(listing);
+  assert.deepEqual(variants.get("google-vertex-anthropic/claude-sonnet-5-5@default"), ["low", "max"], "a disabled variant is left out");
+  assert.deepEqual(variants.get("google-vertex/xai/grok-4.20-reasoning"), []);
+  assert.equal(variants.size, 2);
+});
+
+test("the variant listing is cached, refreshed for new models, and a failure is not retried at once", async () => {
+  const { openCodeVariants, resetOpenCodeVariants } = await import("./server/opencode-variants.ts");
+  resetOpenCodeVariants();
+  const block = (provider, id, variants) => [`${provider}/${id}`, "{", `  "id": "${id}",`, `  "providerID": "${provider}",`, `  "variants": ${JSON.stringify(Object.fromEntries(variants.map((v) => [v, {}])))}`, "}"].join("\n");
+  let runs = 0;
+  let seenEnv;
+  const exec = async (_command, args, opts) => {
+    runs++;
+    seenEnv = opts.env.OPENCODE_CONFIG_CONTENT;
+    assert.deepEqual(args, ["models", "--verbose"]);
+    return { stdout: block("google-vertex", "gemini-4-neon", ["low", "high"]) };
+  };
+  const t0 = 1_000_000;
+  const first = await openCodeVariants("opencode", "{\"inline\":1}", ["google-vertex/gemini-4-neon"], exec, t0);
+  assert.deepEqual(first.variants.get("google-vertex/gemini-4-neon"), ["low", "high"]);
+  assert.equal(seenEnv, "{\"inline\":1}", "OpenCode sees the plugin's config, as an agent does");
+  await openCodeVariants("opencode", "{}", ["google-vertex/gemini-4-neon"], exec, t0 + 1000);
+  assert.equal(runs, 1, "cached");
+  await openCodeVariants("opencode", "{}", ["google-vertex/another-model"], exec, t0 + 2000);
+  assert.equal(runs, 2, "a model the listing was not asked for refreshes it");
+  await openCodeVariants("opencode", "{}", ["google-vertex/another-model"], exec, t0 + 3000);
+  assert.equal(runs, 2, "a model OpenCode does not know does not rerun it every time");
+  resetOpenCodeVariants();
+  const failing = async () => {
+    runs++;
+    throw new Error("spawn opencode ENOENT");
+  };
+  const failed = await openCodeVariants("opencode", "{}", ["x/y"], failing, t0);
+  assert.equal(failed.variants, null);
+  assert.match(failed.note, /ENOENT/);
+  const before = runs;
+  await openCodeVariants("opencode", "{}", ["x/y"], failing, t0 + 60_000);
+  assert.equal(runs, before, "not retried within five minutes");
+  resetOpenCodeVariants();
+});
+
+test("OpenCode (Vertex) models carry OpenCode's effort levels, and only those", async () => {
+  const s = settings({ models: ["claude-sonnet-5-5", "gemini-4-neon", "xai/grok-4.20-reasoning"], targets: { claude: { enabled: false } } });
+  const variants = new Map([
+    ["google-vertex-anthropic/claude-sonnet-5-5@default", ["low", "medium", "high", "xhigh", "max"]],
+    ["google-vertex/gemini-4-neon", ["low", "high"]],
+    ["google-vertex/xai/grok-4.20-reasoning", []],
+  ]);
+  const paseo = fakePaseo();
+  await apply(paseo, s, undefined, "all", variants);
+  const models = Object.fromEntries(paseo.state.providers["opencode-vertex"].models.map((m) => [m.id, m.thinkingOptions]));
+  assert.deepEqual(models["google-vertex-anthropic/claude-sonnet-5-5@default"].map((o) => o.id), ["default", "low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(models["google-vertex-anthropic/claude-sonnet-5-5@default"][0], { id: "default", label: "Default", isDefault: true });
+  assert.equal(models["google-vertex-anthropic/claude-sonnet-5-5@default"][4].label, "Extra high");
+  assert.deepEqual(models["google-vertex/gemini-4-neon"].map((o) => o.id), ["default", "low", "high"]);
+  assert.equal(models["google-vertex/xai/grok-4.20-reasoning"], undefined, "no picker without variants");
+  assert.equal(await needsApply(paseo, s, undefined, [], variants), false, "the same variants rewrite nothing");
+  assert.equal(await needsApply(paseo, s, undefined, [], new Map([...variants, ["google-vertex/gemini-4-neon", ["low"]]])), true);
+  // The status heal writes them too.
+  const { statusRpc } = await import("./shared/rpc.ts");
+  const { handlers } = plugin(ready(s), variants);
+  const healed = fakePaseo();
+  await handlers.get(statusRpc)({}, { paseo: healed });
+  assert.ok(healed.state.providers["opencode-vertex"].models[0].thinkingOptions);
 });

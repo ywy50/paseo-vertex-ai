@@ -4,6 +4,8 @@ import { REGION, vertexSettings, type VertexSettings } from "./shared/settings";
 import { apply, hasProject, isManaged, knownProviderIds, needsApply, providerEntries, type Sweep, targetStates } from "./server/apply";
 import { TARGETS } from "./server/targets";
 import { modelsFor, options } from "./server/targets/types";
+import { openCodeConfig, openCodeTarget, paseoModelId } from "./server/targets/opencode";
+import { openCodeVariants, type Variants } from "./server/opencode-variants";
 import { PROJECT_ID } from "./shared/draft";
 import { FAMILIES, MODEL_ID, type Publisher } from "./shared/families";
 import { accessToken, listCatalog, listPartnerModels, probeAll } from "./server/gcp";
@@ -27,13 +29,27 @@ function withDeadline<T>(work: Promise<T>, deadline: number, what: string): Prom
   });
 }
 
-export default function contribute(server: PluginServerContext) {
+/** For tests: how OpenCode's variants are listed (the real lookup runs the opencode CLI). */
+interface Deps {
+  listVariants?: typeof openCodeVariants;
+}
+
+export default function contribute(server: PluginServerContext, deps: Deps = {}) {
+  const listVariants = deps.listVariants ?? openCodeVariants;
   const settings = server.registerSettings(vertexSettings);
   let lastApply: string[] = [];
   let lastDiscovery: DiscoveryResult | undefined;
   // Applies run one at a time: each reads the settings and the config, then patches it, so two
   // overlapping applies could otherwise finish in the wrong order and leave older settings live.
   let applyChain: Promise<unknown> = Promise.resolve();
+
+  /** OpenCode's effort levels for the OpenCode target's models, when that target is in use. */
+  async function variantsFor(values: VertexSettings): Promise<{ variants: Variants | null; note?: string }> {
+    const o = options(values, openCodeTarget);
+    const models = modelsFor(values, openCodeTarget);
+    if (!o.enabled || !hasProject(values) || models.length === 0) return { variants: null };
+    return listVariants(o.command, JSON.stringify(openCodeConfig(values, models)), models.map(paseoModelId));
+  }
 
   async function saved(): Promise<VertexSettings> {
     const state = await settings.read();
@@ -84,8 +100,10 @@ export default function contribute(server: PluginServerContext) {
     const run = applyChain.then(async () => {
       const values = await saved();
       const known = await knownProviderIds(paseo);
-      if (opts.heal && (!hasProject(values) || !(await needsApply(paseo, values, known, opts.sweep)))) return { values, known, result: null };
-      const result = await apply(paseo, values, known, opts.sweep);
+      const { variants, note } = await variantsFor(values);
+      if (opts.heal && (!hasProject(values) || !(await needsApply(paseo, values, known, opts.sweep, variants)))) return { values, known, result: null };
+      const result = await apply(paseo, values, known, opts.sweep, variants);
+      if (note) result.notes.push(note);
       lastApply = result.notes;
       return { values, known, result };
     });
@@ -102,7 +120,9 @@ export default function contribute(server: PluginServerContext) {
   async function heal(paseo: PaseoApi): Promise<{ values: VertexSettings; known: Set<string> | null }> {
     const values = await saved();
     const known = await knownProviderIds(paseo);
-    if (!hasProject(values) || !(await needsApply(paseo, values, known, []))) return { values, known };
+    if (!hasProject(values)) return { values, known };
+    const { variants } = await variantsFor(values);
+    if (!(await needsApply(paseo, values, known, [], variants))) return { values, known };
     healing ??= chainApply(paseo, { heal: true, sweep: [] }).finally(() => {
       healing = null;
     });

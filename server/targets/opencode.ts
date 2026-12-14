@@ -12,6 +12,7 @@
 // provider's static `env` did not reach the shared server.
 
 import { publisherOf } from "../../shared/families";
+import type { Variants } from "../opencode-variants";
 import { anthropicBaseURL } from "../../shared/vertex";
 import type { VertexSettings } from "../../shared/settings";
 import { description, modelLabel, type Target } from "./types";
@@ -25,7 +26,7 @@ function openCodeModel(id: string): string {
 }
 
 /** Paseo's model ID for an OpenCode model: "<opencode provider>/<model>". */
-function paseoModelId(id: string): string {
+export function paseoModelId(id: string): string {
   return `${PROVIDER[publisherOf(id) ?? "anthropic"]}/${openCodeModel(id)}`;
 }
 
@@ -64,6 +65,22 @@ export function openCodeConfig(s: VertexSettings, models: string[]): Record<stri
 }
 
 /** The cheapest-looking selected model: Haiku, then Flash-Lite, then Flash, then Sonnet, else the first. */
+/** How each OpenCode variant is named in Paseo's effort picker; others are capitalised. */
+const EFFORT_LABELS: Record<string, string> = { minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
+
+/**
+ * Paseo effort options for one model: "Default" (no variant, OpenCode's own default) and each
+ * variant OpenCode lists for it. Paseo passes the chosen option's ID to OpenCode as the variant,
+ * as for its built-in OpenCode provider. None when OpenCode lists no variants for the model.
+ */
+export function thinkingOptions(variants: readonly string[]): { id: string; label: string; isDefault?: boolean }[] | undefined {
+  if (!variants.length) return undefined;
+  return [
+    { id: "default", label: "Default", isDefault: true },
+    ...variants.map((v) => ({ id: v, label: EFFORT_LABELS[v] ?? v.charAt(0).toUpperCase() + v.slice(1) })),
+  ];
+}
+
 export function smallModelOf(models: string[]): string | undefined {
   for (const pattern of [/^claude-haiku-/, /flash-lite/, /flash/, /^claude-sonnet-/]) {
     const hit = models.find((id) => pattern.test(id));
@@ -85,14 +102,17 @@ export const openCodeTarget: Target = {
   launchEnv(s, models) {
     return { OPENCODE_CONFIG_CONTENT: JSON.stringify(openCodeConfig(s, models)) };
   },
-  providerConfig(s, models) {
+  providerConfig(s, models, _baseOptions, variants) {
     const t = s.targets.opencode;
     return {
       extends: "opencode",
       label: t.label,
       description: description(s),
       command: [t.command],
-      models: models.map((id, i) => ({ id: paseoModelId(id), label: modelLabel(s, id), ...(i === 0 ? { isDefault: true } : {}) })),
+      models: models.map((id, i) => {
+        const options = thinkingOptions(variants?.get(paseoModelId(id)) ?? []);
+        return { id: paseoModelId(id), label: modelLabel(s, id), ...(i === 0 ? { isDefault: true } : {}), ...(options ? { thinkingOptions: options } : {}) };
+      }),
     };
   },
 };

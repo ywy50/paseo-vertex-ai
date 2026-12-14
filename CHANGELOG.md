@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-14
+
+- OpenCode (Vertex) models get Paseo's effort picker, with the levels OpenCode offers for each model (for example low to max for Claude 5.5, low to xhigh for Gemini 4). The plugin reads them from the installed OpenCode; Default leaves OpenCode's own default.
+
 ## [0.1.3] - 2026-12-11
 
 - The project and region take effect when you press Use or Discover, or leave the settings screen, never after a pause in typing: a valid prefix of a project ID can be another real project. A region must be a complete location, and an invalid one says so.

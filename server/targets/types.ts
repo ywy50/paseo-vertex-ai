@@ -1,4 +1,5 @@
 import { MODEL_ID } from "../../shared/families";
+import type { Variants } from "../opencode-variants";
 import type { TargetKey, TargetOptions, VertexSettings } from "../../shared/settings";
 
 /** Written into each provider the plugin owns, so it can find and remove its own entries. */
@@ -37,8 +38,11 @@ export interface Target {
    * They also reach the agent's shell, so keep them to what the harness needs.
    */
   launchEnv?(settings: VertexSettings, models: string[]): Record<string, string>;
-  /** The agents.providers entry. Called only with at least one supported model selected. */
-  providerConfig(settings: VertexSettings, models: string[], baseOptions?: Record<string, unknown>): Record<string, unknown>;
+  /**
+   * The agents.providers entry. Called only with at least one supported model selected.
+   * `variants` are OpenCode's effort levels per model, when they could be listed.
+   */
+  providerConfig(settings: VertexSettings, models: string[], baseOptions?: Record<string, unknown>, variants?: Variants | null): Record<string, unknown>;
 }
 
 export function options(settings: VertexSettings, target: Target): TargetOptions {
