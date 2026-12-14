@@ -198,7 +198,9 @@ function plan(
     // provider entry with its own options no longer inherits them.
     const baseOptions = current[t.base]?.options as Record<string, unknown> | undefined;
     const kept = existing ? Object.fromEntries(Object.entries(existing).filter(([k]) => !PLUGIN_KEYS.includes(k))) : {};
-    const entry = { ...kept, ...t.providerConfig(settings, models, baseOptions, variants) };
+    // Without a listing (OpenCode failed or was not asked), keep the effort levels the entry
+    // already has, so one failed listing does not strip every picker until the next success.
+    const entry = { ...kept, ...t.providerConfig(settings, models, baseOptions, variants ?? writtenVariants(existing)) };
     if (!existing || stableJson(existing) !== stableJson(entry)) patch[o.providerId] = entry;
     notes.push(`${t.name}: provider "${o.providerId}" (${o.label}) with ${models.join(", ")}.`);
   }
@@ -211,6 +213,17 @@ function plan(
     }
   }
   return { patch, remove, notes };
+}
+
+/** The effort levels an existing entry offers per model, as variants (without "default"). */
+function writtenVariants(entry: ProviderEntry | undefined): Variants | null {
+  if (!entry || !Array.isArray(entry.models)) return null;
+  const found = new Map<string, string[]>();
+  for (const m of entry.models as { id?: unknown; thinkingOptions?: unknown }[]) {
+    if (typeof m?.id !== "string" || !Array.isArray(m.thinkingOptions)) continue;
+    found.set(m.id, (m.thinkingOptions as { id?: unknown }[]).map((o) => o?.id).filter((id): id is string => typeof id === "string" && id !== "default"));
+  }
+  return found.size ? found : null;
 }
 
 function isLegacy(entry: ProviderEntry): boolean {

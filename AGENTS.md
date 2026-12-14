@@ -109,6 +109,23 @@ Three independent reviews (server, settings screen, docs and release) after 0.1.
 - Through `opencode-vertex` (its dedicated server): Default recorded no variant and 0 reasoning tokens, Low recorded `low` and 0, Max recorded `max` and 216, Gemini 4 Neon High recorded `high` and 2237.
 - Tests never run OpenCode: `contribute` takes an optional `listVariants` for them.
 
+#### Adversarial review, round 1 (2026-12-14), fixed for 0.1.5
+
+- One failed listing returned no variants, so the next heal stripped every picker and the next success wrote them back. A failure now returns the command's last good listing, and `plan` falls back to the `thinkingOptions` already in the entry (`writtenVariants`).
+- `execCommand`'s timeout only signals the child and settles when it exits: a command ignoring SIGTERM held the apply queue for 35 s, and a wrapper left OpenCode running. `runListing` spawns the command in its own process group (POSIX) and kills the group at a 10 s deadline, or uses `terminateProcess` on Windows, and settles at the deadline regardless.
+- `EFFORT_LABELS[v]` returned a function for `constructor` and friends, and Paseo's schema then refused the whole config patch. Labels use `Object.hasOwn`; variant names must match `VARIANT_NAME` (Paseo trims names and maps an empty one to its Default).
+- A listing in progress was shared with a call for another command. Listings are keyed by command and inline config; caches and failures by command.
+- The Apply button forces a fresh listing; the failure note is kept apart from the apply notes and added to the apply and status answers (`withVariantsNote`). Cache ages use `performance.now()`.
+- Tests now fail for each safeguard removed (checked by mutating a copy): the parser's filters and CRLF handling, cache and failure keying and expiry, the empty-listing failure, the runner deadline and child cleanup, the upgrade heal adding levels, the fallback, own-property labels, and the status note.
+
+#### Adversarial review, round 2 (2026-12-14), fixed for 0.1.5
+
+- Every save ran the listing with the saved command, so a command field autosaved mid-typing ran its prefix (`/usr/bin/open models --verbose` while typing "opencode-dev"). Now only the Apply button waits for a listing (`mode: "fresh"`, forced, never joining an older one). Saves and the status (`"cached"`) and agent opens (`"agent"`) use the cached listing or the written levels and start a background listing when `cached().due`, then heal; in the background only the default `opencode`, a command already listed (`hasListed`), or, on an agent open, the saved command may run. The 30 s limit then only has the Apply path's 10 s listing in it.
+- The failure note vanished when the cache still covered the models, and one shared variable let callers clear each other's note. `cached()` returns the note while the failure is newer than the last good listing, and each call carries its own note through `chainApply` and `heal`.
+- `runListing`: SIGTERM to the group, SIGKILL a second later; streams destroyed after a failure; no appends after settling; on Windows `terminateProcess` only while the child runs. The parser resumes after a stray "{" line instead of skipping the next model. Caches keep only the last listed command.
+- The runner test identifies its processes by PIDs written to a temporary file, so overlapping test runs cannot fail it.
+- Mutation check of this round's safeguards: dropping the note, letting saves run any command, Apply not forcing, a forced listing joining an older one, the stray-brace skip and the missing SIGKILL each fail a test.
+
 ## Known limitations
 
 - A per-agent `providerOptions.settings` on a model without fast mode still replaces the layer inside Paseo itself.

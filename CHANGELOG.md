@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-14
+
+- Fix one failed OpenCode listing removing every effort picker until the next success: models now keep the levels they had, and the Status card says why.
+- Fix a hung OpenCode command holding every apply and status request past Paseo's 30-second limit: only Apply waits for a listing now, everything else uses the last one and lists in the background, and a listing has a 10-second deadline that stops the command and its children.
+- Fix a command half-typed in the settings screen being run by a save: a background listing runs only the default `opencode`, a command that listed before, or the saved command once an agent starts on the provider.
+- Fix the reason for missing effort levels disappearing from the Status card while OpenCode still failed.
+- Fix a user-defined OpenCode variant named like a JavaScript built-in (such as `constructor`) making Paseo refuse every provider change; variant names with spaces or symbols are left out.
+- Fix a corrected OpenCode command still reporting the old command's failure.
+- Apply in the Status card now reads OpenCode's effort levels again, for after changing or upgrading OpenCode.
+
 ## [0.1.4] - 2026-12-14
 
 - OpenCode (Vertex) models get Paseo's effort picker, with the levels OpenCode offers for each model (for example low to max for Claude 5.5, low to xhigh for Gemini 4). The plugin reads them from the installed OpenCode; Default leaves OpenCode's own default.

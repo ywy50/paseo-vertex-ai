@@ -69,11 +69,26 @@ function fakePaseo(providers = {}, extra = {}) {
   };
 }
 
-/** No OpenCode in tests: the variant lookup answers from `variants` (a Map) or with none. */
-const fakeVariants = (variants = null) => async () => ({ variants });
+/**
+ * No OpenCode in tests: a variant source that answers from `variants` (a Map) or with none.
+ * `calls` records each listing asked for.
+ */
+function fakeSource({ variants = null, note = undefined, due = false, listed = true, list = null } = {}) {
+  const calls = [];
+  return {
+    calls,
+    // Due only until something lists, as after a real listing.
+    cached: () => ({ variants, ...(note ? { note } : {}), due: due && calls.length === 0 }),
+    list: async (command, inlineConfig, wanted, opts = {}) => {
+      calls.push({ command, force: !!opts.force });
+      return list ? list(command, opts) : { variants, ...(note ? { note } : {}) };
+    },
+    hasListed: () => listed,
+  };
+}
 
 /** Register the plugin against fake host APIs; `read` answers settings.read(). */
-function plugin(read, variants = null) {
+function plugin(read, variants = null, source = fakeSource({ variants })) {
   const hooks = {};
   const handlers = new Map();
   contribute(
@@ -85,7 +100,7 @@ function plugin(read, variants = null) {
         return () => {};
       },
     },
-    { listVariants: fakeVariants(variants) },
+    { variants: source },
   );
   return { hooks, handlers };
 }
@@ -332,7 +347,7 @@ test("the launch hook adds its variables only for this plugin's providers", asyn
       handle: () => {},
       addHook: (name, handler) => { hooks[name] = handler; return () => {}; },
     },
-    { listVariants: fakeVariants() },
+    { variants: fakeSource() },
   );
   const request = { provider: "opencode-vertex", env: { KEEP: "1" } };
   const managed = fakePaseo({ "opencode-vertex": { description: `${MANAGED_MARKER}. x` } });
@@ -367,7 +382,7 @@ test("an install with no project never rewrites or removes the providers another
       handle: (contract, handler) => handlers.set(contract, handler),
       addHook: (name, handler) => { hooks[name] = handler; return () => {}; },
     },
-    { listVariants: fakeVariants() },
+    { variants: fakeSource() },
   );
   const entry = { extends: "claude", description: `${MANAGED_MARKER}. Vertex AI, project other-project, region global.` };
   const paseo = fakePaseo({ "claude-vertex": entry, "opencode-vertex": { ...entry, extends: "opencode" } });
@@ -791,9 +806,10 @@ test("OpenCode's variants are read from its model listing", async () => {
     "{",
     '  "id": "claude-sonnet-5-5@default",',
     '  "providerID": "google-vertex-anthropic",',
-    '  "variants": { "low": { "effort": "low" }, "max": { "effort": "max" }, "xhigh": { "disabled": true } }',
+    '  "variants": { "low": { "effort": "low" }, "max": { "effort": "max" }, "xhigh": { "disabled": true }, "default": {}, "constructor": {}, " high": {}, "": {} }',
     "}",
     "some warning OpenCode printed",
+    "{",
     "google-vertex/xai/grok-4.20-reasoning",
     "{",
     '  "id": "xai/grok-4.20-reasoning",',
@@ -803,47 +819,111 @@ test("OpenCode's variants are read from its model listing", async () => {
     "{ not json",
   ].join("\n");
   const variants = parseVariants(listing);
-  assert.deepEqual(variants.get("google-vertex-anthropic/claude-sonnet-5-5@default"), ["low", "max"], "a disabled variant is left out");
+  assert.deepEqual(variants.get("google-vertex-anthropic/claude-sonnet-5-5@default"), ["low", "max", "constructor"], "disabled, \"default\", empty and padded names are left out");
+  assert.deepEqual(parseVariants(listing.replaceAll("\n", "\r\n")), variants, "Windows line endings");
   assert.deepEqual(variants.get("google-vertex/xai/grok-4.20-reasoning"), []);
-  assert.equal(variants.size, 2);
+  assert.equal(variants.size, 2, "a stray \"{\" line hides nothing");
 });
 
-test("the variant listing is cached, refreshed for new models, and a failure is not retried at once", async () => {
-  const { openCodeVariants, resetOpenCodeVariants } = await import("./server/opencode-variants.ts");
-  resetOpenCodeVariants();
-  const block = (provider, id, variants) => [`${provider}/${id}`, "{", `  "id": "${id}",`, `  "providerID": "${provider}",`, `  "variants": ${JSON.stringify(Object.fromEntries(variants.map((v) => [v, {}])))}`, "}"].join("\n");
-  let runs = 0;
-  let seenEnv;
-  const exec = async (_command, args, opts) => {
-    runs++;
-    seenEnv = opts.env.OPENCODE_CONFIG_CONTENT;
+const listingOf = (models) =>
+  models.map(([provider, id, variants]) => [`${provider}/${id}`, "{", `  "id": "${id}",`, `  "providerID": "${provider}",`, `  "variants": ${JSON.stringify(Object.fromEntries(variants.map((v) => [v, {}])))}`, "}"].join("\n")).join("\n");
+
+test("the variant source caches per command, says when a listing is due, and keeps the last good one", async () => {
+  const { createVariantSource } = await import("./server/opencode-variants.ts");
+  let now = 1_000_000;
+  const runs = [];
+  let answer = async () => listingOf([["google-vertex", "gemini-4-neon", ["low", "high"]]]);
+  const source = createVariantSource(async (command, args, env) => {
+    runs.push(command);
     assert.deepEqual(args, ["models", "--verbose"]);
-    return { stdout: block("google-vertex", "gemini-4-neon", ["low", "high"]) };
-  };
-  const t0 = 1_000_000;
-  const first = await openCodeVariants("opencode", "{\"inline\":1}", ["google-vertex/gemini-4-neon"], exec, t0);
+    assert.equal(env.OPENCODE_CONFIG_CONTENT, "{\"inline\":1}", "OpenCode sees the plugin's config, as an agent does");
+    return answer(command);
+  }, () => now);
+  const neon = ["google-vertex/gemini-4-neon"];
+  assert.equal(source.cached("opencode", neon).due, true, "nothing listed yet");
+  assert.equal(source.hasListed("opencode"), false);
+  const first = await source.list("opencode", "{\"inline\":1}", neon);
   assert.deepEqual(first.variants.get("google-vertex/gemini-4-neon"), ["low", "high"]);
-  assert.equal(seenEnv, "{\"inline\":1}", "OpenCode sees the plugin's config, as an agent does");
-  await openCodeVariants("opencode", "{}", ["google-vertex/gemini-4-neon"], exec, t0 + 1000);
-  assert.equal(runs, 1, "cached");
-  await openCodeVariants("opencode", "{}", ["google-vertex/another-model"], exec, t0 + 2000);
-  assert.equal(runs, 2, "a model the listing was not asked for refreshes it");
-  await openCodeVariants("opencode", "{}", ["google-vertex/another-model"], exec, t0 + 3000);
-  assert.equal(runs, 2, "a model OpenCode does not know does not rerun it every time");
-  resetOpenCodeVariants();
-  const failing = async () => {
-    runs++;
-    throw new Error("spawn opencode ENOENT");
+  assert.equal(source.hasListed("opencode"), true);
+  assert.deepEqual(source.cached("opencode", neon), { variants: first.variants, due: false });
+  assert.equal(source.cached("opencode", ["google-vertex/unknown"]).due, true, "a model it was not asked about makes it due");
+  now += 61 * 60_000;
+  assert.equal(source.cached("opencode", neon).due, true, "an hour later it is due again");
+  // A failure keeps the last good listing, says why while it is the latest word, and is not due again for five minutes.
+  answer = async () => {
+    throw new Error("exit code 1");
   };
-  const failed = await openCodeVariants("opencode", "{}", ["x/y"], failing, t0);
-  assert.equal(failed.variants, null);
-  assert.match(failed.note, /ENOENT/);
-  const before = runs;
-  await openCodeVariants("opencode", "{}", ["x/y"], failing, t0 + 60_000);
-  assert.equal(runs, before, "not retried within five minutes");
-  resetOpenCodeVariants();
+  const failed = await source.list("opencode", "{\"inline\":1}", neon);
+  assert.deepEqual(failed.variants.get("google-vertex/gemini-4-neon"), ["low", "high"]);
+  assert.match(failed.note, /exit code 1/);
+  now += 60_000;
+  const after = source.cached("opencode", neon);
+  assert.match(after.note, /exit code 1/, "the note stays while the failure is newer than the last good listing");
+  assert.equal(after.due, false);
+  assert.ok(after.variants, "the last good listing is still there");
+  now += 5 * 60_000;
+  assert.equal(source.cached("opencode", neon).due, true, "due again after five minutes");
+  answer = async () => listingOf([["google-vertex", "gemini-4-neon", ["low", "high"]]]);
+  await source.list("opencode", "{\"inline\":1}", neon);
+  assert.equal(source.cached("opencode", neon).note, undefined, "recovered: no note");
+  // Another command starts from nothing, and only the last command's listing is kept.
+  await source.list("/other/opencode", "{\"inline\":1}", neon);
+  assert.equal(source.hasListed("opencode"), false);
+  assert.equal(source.hasListed("/other/opencode"), true);
+  // An empty listing is a failure, not "no variants anywhere".
+  answer = async () => "nothing here";
+  const empty = await source.list("/third", "{\"inline\":1}", neon);
+  assert.equal(empty.variants, null);
+  assert.match(empty.note, /listed no models/);
+  // A listing in progress is shared for the same command and config, never with a forced one or another command.
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  answer = async (command) => {
+    await gate;
+    return command === "/old" ? Promise.reject(new Error("spawn /old ENOENT")) : listingOf([["google-vertex", "gemini-4-neon", ["low"]]]);
+  };
+  const before = runs.length;
+  const a = source.list("/old", "{\"inline\":1}", neon);
+  const b = source.list("/old", "{\"inline\":1}", neon);
+  const c = source.list("/old", "{\"inline\":1}", neon, { force: true });
+  const d = source.list("/new", "{\"inline\":1}", neon);
+  release();
+  await Promise.all([a, b, c, d]);
+  assert.equal(runs.length - before, 3, "a and b shared one run; the forced one and the other command ran their own");
+  assert.equal((await d).note, undefined, "the new command's listing is its own");
 });
-
+test("the listing runner stops a hung command and its children at the deadline", { skip: process.platform === "win32" }, async () => {
+  const { runListing } = await import("./server/opencode-variants.ts");
+  const { mkdtempSync, readFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "vertex-ai-runner-"));
+  const pids = join(dir, "pids");
+  // A parent that starts a child, writes both PIDs, then both ignore SIGTERM and hang.
+  const script = `const fs=require('fs');process.on('SIGTERM',()=>{});const c=require('child_process').spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});setTimeout(()=>{},60000)"],{stdio:'ignore'});fs.writeFileSync(${JSON.stringify(pids)},process.pid+' '+c.pid);setTimeout(()=>{},60000)`;
+  const started = Date.now();
+  let error;
+  try {
+    await runListing(process.execPath, ["-e", script], process.env, 1500);
+  } catch (e) {
+    error = e;
+  }
+  assert.match(String(error), /no answer within 1.5 s/);
+  assert.ok(Date.now() - started < 3000, "settles at the deadline, whatever the process does");
+  await new Promise((resolve) => setTimeout(resolve, 1800)); // SIGTERM, then SIGKILL a second later
+  const alive = readFileSync(pids, "utf8").split(" ").map(Number).filter((pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  rmSync(dir, { recursive: true, force: true });
+  assert.deepEqual(alive, [], "neither the command nor its child is left running");
+  assert.equal(await runListing(process.execPath, ["-e", "console.log('ok')"], process.env, 5000), "ok\n");
+  await assert.rejects(runListing(process.execPath, ["-e", "process.exit(3)"], process.env, 5000), /exit code 3/);
+});
 test("OpenCode (Vertex) models carry OpenCode's effort levels, and only those", async () => {
   const s = settings({ models: ["claude-sonnet-5-5", "gemini-4-neon", "xai/grok-4.20-reasoning"], targets: { claude: { enabled: false } } });
   const variants = new Map([
@@ -867,4 +947,83 @@ test("OpenCode (Vertex) models carry OpenCode's effort levels, and only those", 
   const healed = fakePaseo();
   await handlers.get(statusRpc)({}, { paseo: healed });
   assert.ok(healed.state.providers["opencode-vertex"].models[0].thinkingOptions);
+});
+
+test("odd variant names still give Paseo valid effort options", async () => {
+  const { thinkingOptions } = await import("./server/targets/opencode.ts");
+  const options = thinkingOptions(["constructor", "toString", "high"]);
+  assert.deepEqual(options.map((o) => typeof o.label), ["string", "string", "string", "string"]);
+  assert.equal(options[1].label, "Constructor");
+  const { ProviderOverridesSchema } = await import("@getpaseo/protocol/provider-config");
+  const s = settings({ models: ["gemini-4-neon"], targets: { claude: { enabled: false } } });
+  const entry = openCodeTarget.providerConfig(s, ["gemini-4-neon"], undefined, new Map([["google-vertex/gemini-4-neon", ["constructor", "high"]]]));
+  assert.equal(ProviderOverridesSchema.safeParse({ "opencode-vertex": entry }).success, true, "Paseo's schema accepts the entry");
+});
+
+test("effort levels reach an entry written by 0.1.3, survive a failed listing, and the reason is shown", async () => {
+  const { statusRpc, applyRpc } = await import("./shared/rpc.ts");
+  const s = settings({ models: ["gemini-4-neon"], targets: { claude: { enabled: false } } });
+  const variants = new Map([["google-vertex/gemini-4-neon", ["low", "high"]]]);
+  const old = fakePaseo();
+  await apply(old, s); // as 0.1.3 wrote it: no thinkingOptions
+  await plugin(ready(s), variants).handlers.get(statusRpc)({}, { paseo: old });
+  assert.deepEqual(old.state.providers["opencode-vertex"].models[0].thinkingOptions.map((o) => o.id), ["default", "low", "high"], "the heal adds them");
+  // OpenCode now fails: the entry keeps its levels, and the status and Apply say why.
+  const note = "OpenCode did not list its effort levels (spawn opencode ENOENT); OpenCode (Vertex) models keep the effort levels they had, if any.";
+  const failing = plugin(ready(s), null, fakeSource({ variants: null, note }));
+  const patchesBefore = old.state.patches.length;
+  const status = await failing.handlers.get(statusRpc)({}, { paseo: old });
+  assert.equal(old.state.patches.length, patchesBefore, "nothing stripped or rewritten");
+  assert.ok(old.state.providers["opencode-vertex"].models[0].thinkingOptions, "levels kept");
+  assert.ok(status.lastApply.includes(note), "the Status card says why");
+  const applied = await failing.handlers.get(applyRpc)({ sweep: true }, { paseo: old });
+  assert.ok(applied.notes.includes(note), "Apply says why too");
+  // With the OpenCode target off, there is nothing to say.
+  const off = settings({ models: ["gemini-4-neon"], targets: { claude: { enabled: false }, opencode: { enabled: false } } });
+  const quiet = await plugin(ready(off), null, fakeSource({ variants: null, note })).handlers.get(statusRpc)({}, { paseo: fakePaseo() });
+  assert.ok(!quiet.lastApply.includes(note));
+});
+
+test("only Apply waits for a listing, and a save never runs a command OpenCode has not answered for", async () => {
+  const { statusRpc, applyRpc } = await import("./shared/rpc.ts");
+  const variants = new Map([["google-vertex/gemini-4-neon", ["low", "high"]]]);
+  const typed = settings({ models: ["gemini-4-neon"], targets: { claude: { enabled: false }, opencode: { command: "open" } } });
+  // Half-typed "open": due, never listed. Saves and the status must not run it.
+  const unknown = fakeSource({ due: true, listed: false });
+  const p1 = plugin(ready(typed), null, unknown);
+  await p1.handlers.get(applyRpc)({}, { paseo: fakePaseo() });
+  const status = await p1.handlers.get(statusRpc)({}, { paseo: fakePaseo() });
+  assert.deepEqual(unknown.calls, [], "nothing run");
+  assert.ok(status.lastApply.some((n) => n.includes('"open"') && n.includes("Apply")), "the status says when it will be read");
+  // Apply runs it, forced, and waits for it.
+  await p1.handlers.get(applyRpc)({ sweep: true }, { paseo: fakePaseo() });
+  assert.deepEqual(unknown.calls, [{ command: "open", force: true }]);
+  // An agent opening on the provider runs the saved command: Paseo is about to run it anyway.
+  const agentSource = fakeSource({ due: true, listed: false });
+  const p2 = plugin(ready(typed), null, agentSource);
+  const managed = fakePaseo();
+  await apply(managed, typed);
+  await p2.hooks["agent.open.before"]({ request: { provider: "opencode-vertex", env: {} } }, { paseo: managed });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(agentSource.calls, [{ command: "open", force: false }]);
+  // The default command may be listed in the background on a save; the providers are rewritten when it finishes.
+  const plain = settings({ models: ["gemini-4-neon"], targets: { claude: { enabled: false } } });
+  let cachedNow = null;
+  const background = {
+    calls: [],
+    cached: () => ({ variants: cachedNow, due: cachedNow === null }),
+    list: async (command, inlineConfig, wanted, opts = {}) => {
+      background.calls.push({ command, force: !!opts.force });
+      cachedNow = variants;
+      return { variants };
+    },
+    hasListed: () => false,
+  };
+  const p3 = plugin(ready(plain), null, background);
+  const paseo = fakePaseo();
+  const saved = await p3.handlers.get(applyRpc)({}, { paseo });
+  assert.equal(saved.ok, true, "the save did not wait");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(background.calls, [{ command: "opencode", force: false }]);
+  assert.deepEqual(paseo.state.providers["opencode-vertex"].models[0].thinkingOptions.map((o) => o.id), ["default", "low", "high"], "written once the listing finished");
 });

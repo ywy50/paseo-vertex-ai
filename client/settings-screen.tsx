@@ -981,7 +981,7 @@ export function VertexSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           ))}
           <SettingsAction
             label="Rewrite the providers in Paseo"
-            hint="Every change already does this. Use it only after editing Paseo's config by hand."
+            hint="Every change already does this. Use it after editing Paseo's config by hand, or after changing or upgrading OpenCode, so its effort levels are read again."
             actionLabel={applying.isPending ? "Writing…" : "Apply"}
             disabled={applying.isPending}
             onPress={() => applying.mutate({ sweep: true })}

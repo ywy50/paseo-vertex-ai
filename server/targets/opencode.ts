@@ -64,7 +64,6 @@ export function openCodeConfig(s: VertexSettings, models: string[]): Record<stri
   return { provider, ...(small ? { small_model: paseoModelId(small) } : {}) };
 }
 
-/** The cheapest-looking selected model: Haiku, then Flash-Lite, then Flash, then Sonnet, else the first. */
 /** How each OpenCode variant is named in Paseo's effort picker; others are capitalised. */
 const EFFORT_LABELS: Record<string, string> = { minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
 
@@ -77,10 +76,12 @@ export function thinkingOptions(variants: readonly string[]): { id: string; labe
   if (!variants.length) return undefined;
   return [
     { id: "default", label: "Default", isDefault: true },
-    ...variants.map((v) => ({ id: v, label: EFFORT_LABELS[v] ?? v.charAt(0).toUpperCase() + v.slice(1) })),
+    // Own properties only: a variant named "constructor" must not pick up Object.prototype's.
+    ...variants.map((v) => ({ id: v, label: Object.hasOwn(EFFORT_LABELS, v) ? EFFORT_LABELS[v] : v.charAt(0).toUpperCase() + v.slice(1) })),
   ];
 }
 
+/** The cheapest-looking selected model: Haiku, then Flash-Lite, then Flash, then Sonnet, else the first. */
 export function smallModelOf(models: string[]): string | undefined {
   for (const pattern of [/^claude-haiku-/, /flash-lite/, /flash/, /^claude-sonnet-/]) {
     const hit = models.find((id) => pattern.test(id));

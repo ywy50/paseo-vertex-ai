@@ -68,17 +68,14 @@ If a workflow fails transiently before publishing, rerun it. Fix source failures
 
 ## Submit the registry update
 
-Paseo's registry pins each plugin to one reviewed Git commit, and its bot never changes a review PR once it exists ("Once a PR exists, the reviewer owns it", [registry README](https://github.com/getpaseo/plugins/blob/main/README.md)). A new release reaches the registry in one of two ways, depending on whether the plugin is listed yet.
+Every release gets a completely new submission issue in Paseo's registry, also while an earlier submission is still in review. The registry pins each plugin to one reviewed Git commit, and its bot never changes a review PR once it exists ("Once a PR exists, the reviewer owns it", [registry README](https://github.com/getpaseo/plugins/blob/main/README.md)), so editing an old issue or commenting on it leaves that PR on its old version. A new issue gets a new review PR with the new tag.
 
-While the first submission's review PR is still open, reply on that review PR, as [Paseo's publishing docs](https://paseo.sh/docs/plugins/publishing.md) say: "reply on the review PR with the corrected version/revision ... The reviewer updates the pin and listing."
+After verifying the release archive, open [Paseo's live issue chooser](https://github.com/getpaseo/plugins/issues/new/choose) and select the form Paseo currently offers for plugin submissions. If the chooser directs submissions elsewhere, follow that route.
 
-1. Comment on the review PR (getpaseo/plugins#5171 for this plugin) with the new tag, its full commit SHA, the test count and a short summary of what changed.
-2. Edit the submission issue (#5170) so its **Source** link names the same tag, and update the version, commit SHA and test count in its summary. The reviewer reads the issue too.
-3. Do not open another submission issue while that PR is open: it would give the reviewer a second PR for the same plugin.
-
-Once the plugin is listed, each release is a new submission issue: "Git updates are manual: open a new submission with the desired reference". After verifying the release archive, open [Paseo's live issue chooser](https://github.com/getpaseo/plugins/issues/new/choose) and select the form Paseo currently offers for plugin submissions. If the chooser directs submissions elsewhere, follow that route.
-
-Title it "Update Vertex AI (Gemini Platform) to vX.Y.Z". In **Source**, give the repository URL at the tag and a `Commit:` line with the tag's full SHA. Tick the same categories, and in the description name the existing listing and its current pin and summarise what changed, the same way as other Git update issues in the registry (for example "Update Workspace Notepad").
+1. Title it with the plugin's name, "Vertex AI (Gemini Platform)", as Paseo's [publishing docs](https://paseo.sh/docs/plugins/publishing.md) ask. Once the plugin is listed, title updates "Update Vertex AI (Gemini Platform) to vX.Y.Z", like other Git update issues in the registry.
+2. In **Source**, give the repository URL at the new tag, and a `Commit:` line with the tag's full SHA.
+3. Tick **Providers**. In the description, summarise the plugin, then the version, commit, test count and release checks, and name the earlier submission issue this one replaces.
+4. Comment on the earlier submission issue and on its review PR, pointing to the new issue.
 
 For CLI submissions, list the upstream templates at release time. This reads the registry repository's current default branch and prints links to the files it contains.
 

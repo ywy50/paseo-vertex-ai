@@ -15,7 +15,7 @@ Plugins must be enabled on the daemon first: **Settings → Plugins → Enable p
 Install a released version from GitHub. Replace the tag with the release you want:
 
 ```bash
-paseo plugin install github:ywy50/paseo-vertex-ai --ref v0.1.4
+paseo plugin install github:ywy50/paseo-vertex-ai --ref v0.1.5
 ```
 
 Or, to work on the plugin, install it from a checkout. Run this inside the checkout:
@@ -158,7 +158,11 @@ Two options keep the calls on the configured project, whatever the daemon's envi
 
 Each OpenCode (Vertex) model gets Paseo's effort picker with OpenCode's own levels for that model: OpenCode calls them variants, presets it applies to the request (Claude's adaptive thinking effort, Gemini's thinking level, a partner model's reasoning effort). Paseo passes the chosen level to OpenCode as the variant, exactly as for its built-in OpenCode provider; **Default** sends none and leaves OpenCode's default. The levels differ per model, for example low to max for Claude 5.5, low to xhigh for Gemini 4, high and max for GLM 5.2, and none for Grok 4.20 reasoning.
 
-Paseo cannot read them from OpenCode for this provider, because it lists OpenCode models from its shared server, which never sees the plugin's Vertex config. So the plugin runs `opencode models --verbose` itself, with that config in the environment as an agent gets it, and writes each model's variants into the provider as `thinkingOptions` (`server/opencode-variants.ts`). The listing is cached for an hour, refreshed when a model it was not asked about is selected, and takes about a second. Variants you define or disable in your own OpenCode config are included. If OpenCode cannot be run, the models are written without a picker and the Status card says why.
+Paseo cannot read them from OpenCode for this provider, because it lists OpenCode models from its shared server, which never sees the plugin's Vertex config. So the plugin runs `opencode models --verbose` itself, with that config in the environment as an agent gets it, and writes each model's variants into the provider as `thinkingOptions` (`server/opencode-variants.ts`). One listing takes about a second and holds every model OpenCode knows, so it rarely needs repeating. Only **Apply** in the Status card waits for a fresh listing; press it after changing or upgrading OpenCode. Everything else (saves, opening the screen, an agent starting) uses the last listing, or the levels the provider already has, and starts a new listing in the background when one is due: after an hour of the machine's awake time, when a model the listing was not asked about is selected, or five minutes after a failure. The providers are rewritten when it finishes.
+
+A background listing runs only a command Paseo itself would run for an agent: the default `opencode`, a command already listed successfully, or the saved command once an agent starts on the provider. A command half-typed in the settings screen is never run by a save; the Status card says when such a command will be read. A listing must finish within 10 seconds; then the whole command, children included, gets SIGTERM and a second later SIGKILL.
+
+Variants you define or disable in your user-level OpenCode config are included; a workspace's own `opencode.json` is not read, because the listing does not run in a workspace. If OpenCode cannot be run, the models keep the effort levels they already had, and the Status card says why until a listing succeeds.
 
 `OPENCODE_CONFIG_CONTENT` is the only variable the plugin adds to an OpenCode agent; nothing else reaches the agent's shell, so the user's own `gcloud` and Google SDK calls are unaffected. It cannot sit in the provider's `env`. Paseo runs OpenCode agents on one shared OpenCode server, and a provider's static `env` did not reach it. Instead, the plugin's `agent.open.before` hook adds the variable to each agent opened on `opencode-vertex`. Paseo gives a session whose launch environment has extra variables a dedicated OpenCode server started with that environment, and merges its own OpenCode plugin into the `OPENCODE_CONFIG_CONTENT` it finds there.
 

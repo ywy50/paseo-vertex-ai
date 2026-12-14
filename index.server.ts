@@ -5,7 +5,7 @@ import { apply, hasProject, isManaged, knownProviderIds, needsApply, providerEnt
 import { TARGETS } from "./server/targets";
 import { modelsFor, options } from "./server/targets/types";
 import { openCodeConfig, openCodeTarget, paseoModelId } from "./server/targets/opencode";
-import { openCodeVariants, type Variants } from "./server/opencode-variants";
+import { createVariantSource, type VariantSource, type Variants } from "./server/opencode-variants";
 import { PROJECT_ID } from "./shared/draft";
 import { FAMILIES, MODEL_ID, type Publisher } from "./shared/families";
 import { accessToken, listCatalog, listPartnerModels, probeAll } from "./server/gcp";
@@ -31,11 +31,14 @@ function withDeadline<T>(work: Promise<T>, deadline: number, what: string): Prom
 
 /** For tests: how OpenCode's variants are listed (the real lookup runs the opencode CLI). */
 interface Deps {
-  listVariants?: typeof openCodeVariants;
+  variants?: VariantSource;
 }
 
+/** How a caller gets OpenCode's effort levels; see variantsFor. */
+type VariantMode = "fresh" | "cached" | "agent";
+
 export default function contribute(server: PluginServerContext, deps: Deps = {}) {
-  const listVariants = deps.listVariants ?? openCodeVariants;
+  const source = deps.variants ?? createVariantSource();
   const settings = server.registerSettings(vertexSettings);
   let lastApply: string[] = [];
   let lastDiscovery: DiscoveryResult | undefined;
@@ -43,12 +46,39 @@ export default function contribute(server: PluginServerContext, deps: Deps = {})
   // overlapping applies could otherwise finish in the wrong order and leave older settings live.
   let applyChain: Promise<unknown> = Promise.resolve();
 
-  /** OpenCode's effort levels for the OpenCode target's models, when that target is in use. */
-  async function variantsFor(values: VertexSettings): Promise<{ variants: Variants | null; note?: string }> {
+  /**
+   * OpenCode's effort levels for the OpenCode target's models, and why they are missing if they
+   * are. Only the Apply button waits for a listing ("fresh"); it is the one explicit request,
+   * and must answer within Paseo's 30-second limit. Every other path ("cached" for saves and
+   * the status, "agent" for an agent opening on the provider) uses the cached listing, or, with
+   * null, the levels the provider already has, and starts a listing in the background when one
+   * is due; the providers are rewritten when it finishes.
+   *
+   * A background listing runs only a command Paseo itself would run for an agent: the default
+   * "opencode", a command already listed successfully, or, when an agent is opening on the
+   * provider, the saved command. A command half-typed in the settings screen (autosaved after a
+   * pause, "open" on the way to "opencode-dev") is therefore never run by a save or the status.
+   */
+  async function variantsFor(paseo: PaseoApi, values: VertexSettings, mode: VariantMode): Promise<{ variants: Variants | null; note?: string }> {
     const o = options(values, openCodeTarget);
     const models = modelsFor(values, openCodeTarget);
-    if (!o.enabled || !hasProject(values) || models.length === 0) return { variants: null };
-    return listVariants(o.command, JSON.stringify(openCodeConfig(values, models)), models.map(paseoModelId));
+    const shared = TARGETS.filter((t) => options(values, t).providerId === o.providerId).length > 1;
+    if (!o.enabled || !hasProject(values) || models.length === 0 || shared) return { variants: null };
+    const config = JSON.stringify(openCodeConfig(values, models));
+    const ids = models.map(paseoModelId);
+    if (mode === "fresh") return source.list(o.command, config, ids, { force: true });
+    const cached = source.cached(o.command, ids);
+    const mayRun = mode === "agent" || o.command === "opencode" || source.hasListed(o.command);
+    if (cached.due && mayRun) {
+      void source
+        .list(o.command, config, ids)
+        .then(() => heal(paseo, "cached"))
+        .catch((e) => console.warn(`vertex-ai: rewriting the providers failed: ${e instanceof Error ? e.message : String(e)}`));
+    }
+    const waiting = cached.due && !mayRun && !cached.variants
+      ? `OpenCode (Vertex): effort levels for the command "${o.command}" are read when an agent starts on it, or when you press Apply.`
+      : undefined;
+    return { variants: cached.variants, ...(cached.note ?? waiting ? { note: cached.note ?? waiting } : {}) };
   }
 
   async function saved(): Promise<VertexSettings> {
@@ -96,16 +126,16 @@ export default function contribute(server: PluginServerContext, deps: Deps = {})
    * A heal (`heal: true`) is the automatic rewrite of stale providers: it needs a saved project,
    * runs only if something differs, and removes no provider under an unused ID.
    */
-  function chainApply(paseo: PaseoApi, opts: { heal: boolean; sweep: Sweep }) {
+  function chainApply(paseo: PaseoApi, opts: { heal: boolean; sweep: Sweep; mode: VariantMode }) {
     const run = applyChain.then(async () => {
       const values = await saved();
       const known = await knownProviderIds(paseo);
-      const { variants, note } = await variantsFor(values);
-      if (opts.heal && (!hasProject(values) || !(await needsApply(paseo, values, known, opts.sweep, variants)))) return { values, known, result: null };
+      if (opts.heal && !hasProject(values)) return { values, known, result: null, note: undefined };
+      const { variants, note } = await variantsFor(paseo, values, opts.mode);
+      if (opts.heal && !(await needsApply(paseo, values, known, opts.sweep, variants))) return { values, known, result: null, note };
       const result = await apply(paseo, values, known, opts.sweep, variants);
-      if (note) result.notes.push(note);
       lastApply = result.notes;
-      return { values, known, result };
+      return { values, known, result, note };
     });
     applyChain = run.catch(() => undefined);
     return run;
@@ -117,22 +147,25 @@ export default function contribute(server: PluginServerContext, deps: Deps = {})
    * or behind each other's provider-list lookups, and a heal already in progress is shared.
    */
   let healing: ReturnType<typeof chainApply> | null = null;
-  async function heal(paseo: PaseoApi): Promise<{ values: VertexSettings; known: Set<string> | null }> {
+  async function heal(paseo: PaseoApi, mode: VariantMode): Promise<{ values: VertexSettings; known: Set<string> | null; note?: string }> {
     const values = await saved();
     const known = await knownProviderIds(paseo);
     if (!hasProject(values)) return { values, known };
-    const { variants } = await variantsFor(values);
-    if (!(await needsApply(paseo, values, known, [], variants))) return { values, known };
-    healing ??= chainApply(paseo, { heal: true, sweep: [] }).finally(() => {
+    const { variants, note } = await variantsFor(paseo, values, mode);
+    if (!(await needsApply(paseo, values, known, [], variants))) return { values, known, note };
+    healing ??= chainApply(paseo, { heal: true, sweep: [], mode }).finally(() => {
       healing = null;
     });
     const done = await healing;
-    return { values: done.values, known: done.known };
+    return { values: done.values, known: done.known, note: done.note };
   }
 
+  /** The notes for the Status card: an apply's own, and why effort levels are missing, if they are. */
+  const withNote = (notes: string[], note?: string) => (note ? [...notes, note] : notes);
+
   server.handle(applyRpc, async ({ renamed, sweep }, { paseo }) => {
-    const { values, known, result } = await chainApply(paseo, { heal: false, sweep: sweep ? "all" : (renamed ?? []) });
-    return { ok: result?.ok ?? true, notes: result?.notes ?? [], targets: await targetStates(paseo, values, known) };
+    const { values, known, result, note } = await chainApply(paseo, { heal: false, sweep: sweep ? "all" : (renamed ?? []), mode: sweep ? "fresh" : "cached" });
+    return { ok: result?.ok ?? true, notes: withNote(result?.notes ?? [], note), targets: await targetStates(paseo, values, known) };
   });
 
   // Launch-time variables each target needs (Target.launchEnv): OpenCode's inline config, which
@@ -162,7 +195,7 @@ export default function contribute(server: PluginServerContext, deps: Deps = {})
     // otherwise plan "no project set" and remove the providers the configured copy wrote.
     // Clearing the project on purpose removes them through the save, not here.
     if (hasProject(s)) {
-      void heal(paseo).catch((e) =>
+      void heal(paseo, "agent").catch((e) =>
         console.warn(`vertex-ai: rewriting the providers failed: ${e instanceof Error ? e.message : String(e)}`),
       );
     }
@@ -177,8 +210,8 @@ export default function contribute(server: PluginServerContext, deps: Deps = {})
   // what this version would write (after an upgrade, for example), they are rewritten first;
   // only with a project saved, for the same reason as in the launch hook.
   server.handle(statusRpc, async (_input, { paseo }) => {
-    const { values, known } = await heal(paseo);
-    return { targets: await targetStates(paseo, values, known), lastApply, discovery: lastDiscovery };
+    const { values, known, note } = await heal(paseo, "cached");
+    return { targets: await targetStates(paseo, values, known), lastApply: withNote(lastApply, note), discovery: lastDiscovery };
   });
 
   return () => {};
