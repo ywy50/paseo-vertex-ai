@@ -9,7 +9,7 @@ The plugin adds providers that extend Paseo's built-in ones. No proxy or gateway
 
 ## Setup
 
-- Claude Code, OpenCode, or both installed on the daemon machine.
+- Claude Code, OpenCode, or both installed on the daemon machine. The Status card says when the installed Claude Code is too old for the plugin or does not know a selected model yet.
 - Application Default Credentials on the daemon machine, from `gcloud auth application-default login` or a service account key in `GOOGLE_APPLICATION_CREDENTIALS`. The plugin reads user and service account credentials itself. For other credential types it asks `gcloud`.
 - A Google Cloud project with the Vertex AI API on and access to the models you want, through Model Garden.
 
@@ -27,7 +27,7 @@ Every change saves itself: switches at once, most text fields a moment after you
 
 ## Data and permissions
 
-The plugin talks to Google: the OAuth token endpoint, to turn your credentials into an access token, and the Vertex AI API, for the catalogs and the test requests. When a partner family is switched on, it also downloads the public model list from models.dev, because Google's catalog misses some partner models. That request carries nothing about you or your project. To read OpenCode's effort levels, the plugin runs the configured OpenCode command on the daemon machine to list its models: when you press Apply, and otherwise in the background at most once an hour (sooner for a newly selected model the last listing did not cover, or five minutes after a failure). In the background it runs only the default command, a command that has listed before, or the saved command once an agent starts on the provider, never text still being typed. OpenCode reads its own configuration and model catalog then, as whenever it starts. Agents send their prompts to Vertex AI through Claude Code or OpenCode. Usage is billed to your project.
+The plugin talks to Google: the OAuth token endpoint, to turn your credentials into an access token, and the Vertex AI API, for the catalogs and the test requests. When a partner family is switched on, it also downloads the public model list from models.dev, because Google's catalog misses some partner models. That request carries nothing about you or your project. To read OpenCode's effort levels, the plugin runs the configured OpenCode command on the daemon machine to list its models: when you press Apply, and otherwise in the background at most once an hour (sooner for a newly selected model the last listing did not cover, or five minutes after a failure). In the background it runs only the default command, a command that has listed before, or the saved command once an agent starts on the provider, never text still being typed. OpenCode reads its own configuration and model catalog then, as whenever it starts. To tell you when Claude Code needs an update, the plugin runs the configured Claude Code command with `--version` and reads its executable for the selected model IDs: every time you press Apply; when the settings screen opens, when a change is saved, and when an agent starts on Claude (Vertex), at most once every ten minutes unless Claude Code or the selected models change. The same rule decides which command may run. Agents send their prompts to Vertex AI through Claude Code or OpenCode. Usage is billed to your project.
 
 The plugin changes Paseo's configuration only for the providers it owns. It finds them by their description, so it never edits or removes another provider. It adds to an agent's launch environment only what the harness needs: the Vertex config for OpenCode agents, and three empty routing variables for Claude Code agents.
 
@@ -37,7 +37,7 @@ Agents stay on your project when something else on the machine points elsewhere:
 
 - Claude Code runs only the Claude models. Gemini and partner models are offered through OpenCode.
 - Effort levels: Claude (Vertex) has Claude Code's levels, and each OpenCode (Vertex) model has the levels OpenCode offers for it, read from the installed OpenCode. A model OpenCode offers none for has no picker.
-- Subagents that Claude Code starts inside an agent stay on Vertex, whichever model they ask for. OpenCode's built-in subagents use the agent's Vertex model; an agent definition in your own OpenCode config that names another provider's model goes to that provider. Child agents started through Paseo's own tools choose their provider themselves.
+- Subagents that Claude Code starts inside an agent stay on Vertex, whichever model they ask for. One that asks for a family (Opus, Sonnet, Haiku, Fable) gets the selected model of that family, or the smallest selected one; one pinned to a model that is not selected calls Vertex with that model and fails if your project cannot call it. OpenCode's built-in subagents use the agent's Vertex model; an agent definition in your own OpenCode config that names another provider's model goes to that provider. Child agents started through Paseo's own tools choose their provider themselves.
 - The context window of each model is the harness's own value for that model. The plugin does not set it.
 - A per-agent settings override (`providerOptions.settings`) on a Claude model without fast mode replaces the plugin's Vertex settings for that agent.
 - Partner models in the `us` and `eu` locations are untested.

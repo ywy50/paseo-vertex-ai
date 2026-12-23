@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+- Fix Claude Code subagents on Claude (Vertex) silently running on the agent's own model when your Claude Code settings have an `availableModels` list without the Vertex model IDs: a subagent asking for `sonnet` ran on Opus. The plugin's settings now allow every Claude model
+- A Claude Code subagent asking for `fable` gets the selected Fable model, or the smallest selected model, like the other families
+- The Status card says when the installed Claude Code needs an update: when it is older than the oldest version the plugin's Vertex routing was checked with, or when it does not know a selected model yet (Claude Code 2.1.347 and `claude-sonnet-5-6`, for example). Apply checks again after an update
+
 ## [0.1.5] - 2026-12-14
 
 - Fix one failed OpenCode listing removing every effort picker until the next success: models now keep the levels they had, and the Status card says why.

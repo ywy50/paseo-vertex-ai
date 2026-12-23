@@ -15,7 +15,7 @@ Plugins must be enabled on the daemon first: **Settings → Plugins → Enable p
 Install a released version from GitHub. Replace the tag with the release you want:
 
 ```bash
-paseo plugin install github:ywy50/paseo-vertex-ai --ref v0.1.5
+paseo plugin install github:ywy50/paseo-vertex-ai --ref v0.2.0
 ```
 
 Or, to work on the plugin, install it from a checkout. Run this inside the checkout:
@@ -59,6 +59,7 @@ Recipes for problems people hit, one per file in `docs/cookbook/`: ground rules,
 | A selected model does not show up when choosing a model for an agent | [A model is missing from Paseo's model picker](docs/cookbook/a-model-is-missing-from-the-picker.md) |
 | An OpenCode (Vertex) agent fails with "Model not found" | [An OpenCode (Vertex) agent says "Model not found"](docs/cookbook/opencode-says-model-not-found.md) |
 | Discover fails with a credentials or token error | [Fixing Google credentials](docs/cookbook/fixing-credentials.md) |
+| The Status card says Claude Code needs an update, or a Claude Code subagent runs on the agent's own model instead of the one it asked for | [Claude Code is too old, or a subagent runs on the wrong model](docs/cookbook/claude-code-too-old-or-subagent-on-wrong-model.md) |
 | You want the plugin and its providers gone | [Removing the plugin cleanly](docs/cookbook/removing-the-plugin-cleanly.md) |
 
 ---
@@ -105,8 +106,9 @@ A settings layer sits above the user's settings, so it wins. It travels as the p
 | `env.CLAUDE_CODE_USE_BEDROCK`, `_MANTLE`, `_ANTHROPIC_AWS`, `_ANTHROPIC_GOOGLE_CLOUD`, `_FOUNDRY`, `_GATEWAY` | empty, which means off | Claude Code checks these providers before Vertex, so any of them switched on elsewhere would take the agent off Vertex |
 | `env.ANTHROPIC_UNIX_SOCKET` | empty | Covers a socket set in the user's settings; one in the environment is emptied at launch, see below |
 | `env.CLAUDE_CODE_SKIP_VERTEX_AUTH` | empty | A Vertex gateway setup in the user's settings skips Google authentication; with the host pinned to Google every call would fail |
-| `env.ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL` | the newest selected model of each family | Claude Code resolves these aliases internally, for example for its background Haiku calls. A family with no selected model falls back to the smallest selected model |
+| `env.ANTHROPIC_DEFAULT_{FABLE,OPUS,SONNET,HAIKU}_MODEL` | the newest selected model of each family | Claude Code resolves these aliases internally, for example for its background Haiku calls and a subagent asking for `fable`. A family with no selected model falls back to the smallest selected model |
 | `modelOverrides` | each model mapped to itself | Neutralises a user-level override for the same ID, such as one that maps it to a gateway's model name |
+| `availableModels` | the Claude family prefixes (`claude-opus`, `claude-sonnet`, `claude-haiku`, `claude-fable`), then every selected model and alias target | `availableModels` is an allowlist, and the highest settings source that sets it owns it whole, so this list replaces the user's. A subagent whose model is not on the list is not refused: it silently runs on the agent's own model. With a user list naming only gateway IDs, a subagent on `sonnet` ran on Opus. An entry matches every model ID that begins with it, so the prefixes allow every Claude model, as with no list. The exact IDs keep the selected models allowed when the user's settings set `availableModelsMatch` to `exact` |
 
 The rest of the user's Claude Code settings, such as permissions, hooks, skills and the status line, stay in effect.
 
@@ -124,7 +126,7 @@ The plugin's `agent.open.before` hook sets these three to empty values in each C
 
 Paseo's **Subagents** track shows two different things:
 
-- **The harness's own subagents**, such as Claude Code's Task tool. They run inside the agent's process, so they stay on Vertex. On Claude (Vertex) the whole Claude Code process is in Vertex mode: a subagent on another model (`haiku`, `sonnet`, `opus`) gets the selected Vertex model of that family, or the smallest selected one, and a subagent pinned to any other model still calls Vertex. OpenCode's built-in subagents use the agent's Vertex model; an agent definition in the user's own OpenCode config that names a model from another provider goes to that provider, by OpenCode's design.
+- **The harness's own subagents**, such as Claude Code's Task tool. They run inside the agent's process, so they stay on Vertex. On Claude (Vertex) the whole Claude Code process is in Vertex mode: a subagent on another model (`haiku`, `sonnet`, `opus`, `fable`) gets the selected Vertex model of that family, or the smallest selected one. A subagent pinned to a model ID that is not selected, such as `claude-sonnet-5`, calls Vertex with that ID; if the project cannot call it, the subagent fails. A model blocked by an allowlist in Claude Code's managed settings runs on the agent's own model instead, without a word; the subagent's `resolvedModel` in the agent's transcript shows which model ran. OpenCode's built-in subagents use the agent's Vertex model; an agent definition in the user's own OpenCode config that names a model from another provider goes to that provider, by OpenCode's design.
 - **Paseo child agents**, started with Paseo's `create_agent` tool or `paseo run`. They are separate agents and name their own provider, which can be any provider on the host. Paseo does not make them inherit the parent's provider.
 
 ### OpenCode
@@ -182,6 +184,8 @@ What still applies:
 - The calls go to Google's public Vertex hosts. A Private Service Connect endpoint set in `ANTHROPIC_VERTEX_BASE_URL` is replaced.
 - A network proxy (`HTTPS_PROXY` and the like) still carries the calls; they keep their destination.
 - A per-agent `providerOptions.settings` on a model without fast mode replaces the layer inside Paseo itself, and that agent then runs on the user's normal Claude Code setup.
+- The plugin checks the installed Claude Code: `claude --version` against the oldest version the routing was checked with (`MIN_CLAUDE_CODE` in `server/claude-code.ts`), and whether its executable names each selected model. The **Status** card says when Claude Code needs an update. A command that is a wrapper script, not Claude Code itself, gets only the version check
+- An `availableModels` list in Claude Code's managed settings ranks above the layer. A subagent on a model it leaves out runs on the agent's own model
 - Partner models in the `us` and `eu` locations are untested: OpenCode builds their URLs with `<location>-aiplatform.googleapis.com`, which is not Google's multi-region host.
 
 ### Discovery

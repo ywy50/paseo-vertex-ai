@@ -6,6 +6,7 @@ import { vertexSettingsSchema } from "./shared/settings.ts";
 import { claudeOptions, claudeSettingsLayer, claudeTarget, CLEARED_AT_LAUNCH, OTHER_ROUTES } from "./server/targets/claude.ts";
 import { openCodeConfig, openCodeTarget, smallModelOf } from "./server/targets/opencode.ts";
 import { apply, isManaged, needsApply, targetStates } from "./server/apply.ts";
+import { createClaudeCodeSource, locate, MARKER, MIN_CLAUDE_CODE, older, parseVersion, scanFile } from "./server/claude-code.ts";
 import { LEGACY_MARKERS, MANAGED_MARKER } from "./server/targets/types.ts";
 import { classify, dropToken, host, probe, wantsMoreTokens } from "./server/gcp.ts";
 import { draftOf, fromDraft, PROJECT_ID, refreshDraft, usableProviderId } from "./shared/draft.ts";
@@ -87,8 +88,25 @@ function fakeSource({ variants = null, note = undefined, due = false, listed = t
   };
 }
 
+/**
+ * No Claude Code in tests: a check that answers with `notes`. `calls` records each check run.
+ */
+function fakeClaudeCode({ notes = [], due = false, checked = true, delay = 0 } = {}) {
+  const calls = [];
+  return {
+    calls,
+    cached: () => ({ notes: calls.length ? notes : null, due: due && calls.length === 0 }),
+    check: async (command, models, opts = {}) => {
+      calls.push({ command, models: [...models], force: !!opts.force });
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      return { notes };
+    },
+    hasChecked: () => checked,
+  };
+}
+
 /** Register the plugin against fake host APIs; `read` answers settings.read(). */
-function plugin(read, variants = null, source = fakeSource({ variants })) {
+function plugin(read, variants = null, source = fakeSource({ variants }), claudeCode = fakeClaudeCode(), checkWaitMs = undefined) {
   const hooks = {};
   const handlers = new Map();
   contribute(
@@ -100,7 +118,7 @@ function plugin(read, variants = null, source = fakeSource({ variants })) {
         return () => {};
       },
     },
-    { variants: source },
+    { variants: source, claudeCode, checkWaitMs },
   );
   return { hooks, handlers };
 }
@@ -178,6 +196,19 @@ test("Claude Code gets Vertex mode, aliases for every family, and identity overr
   assert.deepEqual(Object.keys(claudeTarget.launchEnv(s, models)), [...CLEARED_AT_LAUNCH]);
   assert.equal(layer.env.ANTHROPIC_DEFAULT_OPUS_MODEL, "claude-haiku-5-5", "a missing family falls back to the smallest selected");
   assert.deepEqual(layer.modelOverrides, { "claude-sonnet-5-5": "claude-sonnet-5-5", "claude-haiku-5-5": "claude-haiku-5-5" });
+  // The user's availableModels allowlist would send a subagent on "sonnet" to the agent's own
+  // model; the layer lists every selected model and alias target.
+  // The family prefixes keep every Claude model allowed, as with no list at all; the exact IDs
+  // cover a user setting of availableModelsMatch "exact".
+  const prefixes = ["claude-opus", "claude-sonnet", "claude-haiku", "claude-fable"];
+  assert.deepEqual(layer.availableModels, [...prefixes, "claude-sonnet-5-5", "claude-haiku-5-5"]);
+  const opusOnly = claudeSettingsLayer(settings(), ["claude-opus-5-5", "claude-sonnet-5-6"]);
+  assert.deepEqual(opusOnly.availableModels, [...prefixes, "claude-opus-5-5", "claude-sonnet-5-6"], "each alias target is on the list once");
+  assert.equal(opusOnly.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, "claude-sonnet-5-6");
+  assert.equal(opusOnly.env.ANTHROPIC_DEFAULT_FABLE_MODEL, "claude-sonnet-5-6", "fable is pinned too, to the smallest selected model");
+  assert.equal(claudeSettingsLayer(settings(), ["claude-fable-5-2", "claude-haiku-5-5"]).env.ANTHROPIC_DEFAULT_FABLE_MODEL, "claude-fable-5-2");
+  assert.equal(claudeSettingsLayer(settings(), ["claude-fable-5-2"]).env.ANTHROPIC_DEFAULT_SONNET_MODEL, "claude-fable-5-2", "fable alone is the fallback");
+  assert.deepEqual(JSON.parse(claudeOptions(opusOnly, { extraArgs: { settings: JSON.stringify({ availableModels: ["vertex-claude-opus-5-5"] }) } }).extraArgs.settings).availableModels, opusOnly.availableModels, "the layer's list wins over a base option's");
   const entry = claudeTarget.providerConfig(s, models);
   assert.equal(entry.extends, "claude");
   assert.ok(entry.description.startsWith(MANAGED_MARKER));
@@ -347,7 +378,7 @@ test("the launch hook adds its variables only for this plugin's providers", asyn
       handle: () => {},
       addHook: (name, handler) => { hooks[name] = handler; return () => {}; },
     },
-    { variants: fakeSource() },
+    { variants: fakeSource(), claudeCode: fakeClaudeCode() },
   );
   const request = { provider: "opencode-vertex", env: { KEEP: "1" } };
   const managed = fakePaseo({ "opencode-vertex": { description: `${MANAGED_MARKER}. x` } });
@@ -382,7 +413,7 @@ test("an install with no project never rewrites or removes the providers another
       handle: (contract, handler) => handlers.set(contract, handler),
       addHook: (name, handler) => { hooks[name] = handler; return () => {}; },
     },
-    { variants: fakeSource() },
+    { variants: fakeSource(), claudeCode: fakeClaudeCode() },
   );
   const entry = { extends: "claude", description: `${MANAGED_MARKER}. Vertex AI, project other-project, region global.` };
   const paseo = fakePaseo({ "claude-vertex": entry, "opencode-vertex": { ...entry, extends: "opencode" } });
@@ -1026,4 +1057,219 @@ test("only Apply waits for a listing, and a save never runs a command OpenCode h
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.deepEqual(background.calls, [{ command: "opencode", force: false }]);
   assert.deepEqual(paseo.state.providers["opencode-vertex"].models[0].thinkingOptions.map((o) => o.id), ["default", "low", "high"], "written once the listing finished");
+});
+
+test("Claude Code versions compare numerically", () => {
+  assert.deepEqual(parseVersion("2.1.356 (Claude Code)"), [2, 1, 356]);
+  assert.equal(parseVersion("command not found"), null);
+  assert.equal(older([2, 1, 99], [2, 1, 341]), true, "99 < 341, not as text");
+  assert.equal(older([2, 1, 341], [2, 1, 341]), false);
+  assert.equal(older([2, 2, 0], [2, 1, 341]), false);
+  assert.equal(older([1, 9, 999], [2, 0, 0]), true);
+});
+
+test("the executable scan finds model IDs across chunk boundaries and needs the marker", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "vertex-cc-"));
+  const file = join(dir, "claude");
+  // The reader uses 4 MiB chunks; put one ID across the first boundary.
+  const id = "claude-sonnet-5-6";
+  const big = Buffer.alloc((4 << 20) + 1024, 0x2e);
+  big.write(id, (4 << 20) - 7, "latin1");
+  big.write(MARKER, 100, "latin1");
+  await writeFile(file, big);
+  assert.deepEqual([...(await scanFile(file, [id, "claude-opus-9-9"]))], [id]);
+  // The marker is a model too: asked for, it is reported like any other.
+  assert.deepEqual([...(await scanFile(file, [MARKER]))], [MARKER]);
+  // A shorter ID inside a longer one is not found; a dated or Vertex-dated form, or a quoted one, is.
+  const ids = join(dir, "ids");
+  await writeFile(ids, `${MARKER}\0"claude-opus-5-5"\0claude-sonnet-4-5-20250929\0claude-haiku-4-5@20251001\0`);
+  assert.deepEqual([...(await scanFile(ids, ["claude-opus-5", "claude-opus-5-5", "claude-sonnet-4-5", "claude-haiku-4-5"]))].sort(), ["claude-haiku-4-5", "claude-opus-5-5", "claude-sonnet-4-5"]);
+  // An ID at the very end of the file, with no bytes after it, counts.
+  const atEnd = join(dir, "end");
+  await writeFile(atEnd, `${MARKER} claude-sonnet-5-6`);
+  assert.deepEqual([...(await scanFile(atEnd, ["claude-sonnet-5-6"]))], ["claude-sonnet-5-6"]);
+  // A longer ID straddling a chunk boundary does not make the shorter one count.
+  const straddle = Buffer.alloc((4 << 20) + 1024, 0x2e);
+  straddle.write(MARKER, 100, "latin1");
+  straddle.write("claude-opus-5-5", (4 << 20) - "claude-opus-5".length, "latin1");
+  const straddleFile = join(dir, "straddle");
+  await writeFile(straddleFile, straddle);
+  assert.deepEqual([...(await scanFile(straddleFile, ["claude-opus-5", "claude-opus-5-5"]))], ["claude-opus-5-5"]);
+  const wrapper = join(dir, "wrapper");
+  await writeFile(wrapper, `#!/bin/sh\nexec claude --model ${id} "$@"\n`);
+  assert.equal(await scanFile(wrapper, [id]), null, "a file without the marker is not Claude Code: nothing reported missing");
+});
+
+test("a command is found on PATH through symlinks, and its fingerprint changes with the file", async () => {
+  const { symlink, mkdir } = await import("node:fs/promises");
+  const dir = await mkdtemp(join(tmpdir(), "vertex-path-"));
+  await mkdir(join(dir, "bin"));
+  await writeFile(join(dir, "v1"), "one");
+  await writeFile(join(dir, "v2"), "two!");
+  await symlink(join(dir, "v1"), join(dir, "bin", "claude-test"));
+  const PATH = process.env.PATH;
+  process.env.PATH = `/nonexistent:${join(dir, "bin")}`;
+  try {
+    const first = locate("claude-test");
+    assert.ok(first.path.endsWith("v1"));
+    const { rm } = await import("node:fs/promises");
+    await rm(join(dir, "bin", "claude-test"));
+    await symlink(join(dir, "v2"), join(dir, "bin", "claude-test")); // what `claude update` does
+    assert.notEqual(locate("claude-test").fingerprint, first.fingerprint);
+    assert.equal(locate("no-such-command-zz9"), null);
+    assert.ok(locate(join(dir, "v1")).path.endsWith("v1"), "a path works too");
+  } finally {
+    process.env.PATH = PATH;
+  }
+});
+
+test("the Claude Code check says when an update is needed, and caches until the executable changes", async () => {
+  let version = "2.1.347 (Claude Code)";
+  let fingerprint = "a";
+  let now = 0;
+  const runs = [];
+  const source = createClaudeCodeSource({
+    run: async (command, args) => {
+      runs.push([command, ...args]);
+      if (command === "missing") throw new Error("spawn missing ENOENT");
+      return version;
+    },
+    find: (command) => (command === "missing" ? null : { path: "/x/claude", fingerprint }),
+    scan: async (_file, ids) => new Set(ids.filter((id) => id !== "claude-sonnet-5-6" || version.startsWith("2.1.356"))),
+    clock: () => now,
+  });
+  const models = ["claude-opus-5-5", "claude-sonnet-5-6"];
+  assert.deepEqual(source.cached("claude", models), { notes: null, due: true });
+  const first = await source.check("claude", models);
+  assert.equal(first.notes.length, 1);
+  assert.match(first.notes[0], /Claude Code 2\.1\.347 does not know claude-sonnet-5-6 yet/);
+  assert.match(first.notes[0], /`claude update`/);
+  assert.deepEqual(runs, [["claude", "--version"]]);
+  assert.equal(source.hasChecked("claude"), true);
+  assert.deepEqual(source.cached("claude", models), { notes: first.notes, due: false });
+  now = 11 * 60_000;
+  assert.equal(source.cached("claude", models).due, true, "due again after ten minutes");
+  now = 0;
+  // `claude update`: a new executable behind the same command makes the check due at once.
+  version = "2.1.356 (Claude Code)";
+  fingerprint = "b";
+  assert.deepEqual(source.cached("claude", models), { notes: null, due: true });
+  assert.deepEqual((await source.check("claude", models)).notes, [], "nothing to say once it is new enough");
+  assert.equal(source.cached("claude", ["claude-opus-5-5"]).due, true, "other models: due");
+  // Older than the routing was checked with.
+  version = "2.1.300 (Claude Code)";
+  fingerprint = "c";
+  const old = await source.check("claude", ["claude-opus-5-5"]);
+  assert.ok(old.notes.some((n) => n.includes(`older than ${MIN_CLAUDE_CODE}`)));
+  // Not installed.
+  const missing = await source.check("missing", models);
+  assert.match(missing.notes[0], /"missing --version" failed \(spawn missing ENOENT\)/);
+  assert.equal(source.hasChecked("missing"), false);
+});
+
+test("the Claude Code check names a custom command, survives a failing scan, joins or forces, and keeps the newest result", async () => {
+  let releaseSlow;
+  const slowGate = new Promise((resolve) => { releaseSlow = resolve; });
+  let now = 0;
+  let scans = 0;
+  let version = "2.1.347";
+  const source = createClaudeCodeSource({
+    run: async (command) => {
+      if (command === "slow") {
+        await slowGate;
+        throw new Error("no answer within 5 s");
+      }
+      return version;
+    },
+    find: (command) => ({ path: `/x/${command}`, fingerprint: command }),
+    scan: async (file, ids) => {
+      scans++;
+      if (file === "/x/broken") throw new Error("EACCES");
+      return new Set(ids.filter((id) => id !== "claude-sonnet-5-6"));
+    },
+    clock: () => now,
+  });
+  const custom = await source.check("my-claude", ["claude-sonnet-5-6"]);
+  assert.match(custom.notes[0], /Update the Claude Code that "my-claude" runs/);
+  assert.deepEqual((await source.check("broken", ["claude-sonnet-5-6"])).notes, [], "a failing scan reports no model missing");
+  // A second check while one runs joins it; a forced one starts its own.
+  scans = 0;
+  const a = source.check("claude", ["claude-sonnet-5-6"]);
+  const b = source.check("claude", ["claude-sonnet-5-6"]);
+  const c = source.check("claude", ["claude-sonnet-5-6"], { force: true });
+  assert.equal(a, b, "joined");
+  assert.notEqual(a, c, "forced");
+  await Promise.all([a, c]);
+  assert.equal(scans, 2);
+  // An older, slower check finishing last does not replace a newer result.
+  now = 1;
+  const old = source.check("slow", ["claude-sonnet-5-6"]);
+  now = 2;
+  version = "2.1.356";
+  await source.check("slow-fixed", ["claude-sonnet-5-6"]); // a newer check, finished first
+  releaseSlow();
+  await old;
+  assert.deepEqual(source.cached("slow-fixed", ["claude-sonnet-5-6"]).notes?.length, 1, "the newer result stays cached");
+  assert.equal(source.cached("slow", ["claude-sonnet-5-6"]).notes, null, "the older one was not cached over it");
+});
+
+test("the Status card and Apply say when Claude Code needs an update, and a save never runs an unknown command", async () => {
+  const { statusRpc, applyRpc } = await import("./shared/rpc.ts");
+  const note = "Claude (Vertex): Claude Code 2.1.347 does not know claude-sonnet-5-6 yet; it still runs it, but as an unknown model. Update it with `claude update`, then press Apply.";
+  const s = settings({ models: ["claude-opus-5-5", "claude-sonnet-5-6"], targets: { opencode: { enabled: false } } });
+  // The status waits for a due check of the default command.
+  const due = fakeClaudeCode({ notes: [note], due: true });
+  const status = await plugin(ready(s), null, fakeSource(), due).handlers.get(statusRpc)({}, { paseo: fakePaseo() });
+  assert.ok(status.lastApply.includes(note), "the Status card says it");
+  assert.deepEqual(due.calls, [{ command: "claude", models: ["claude-opus-5-5", "claude-sonnet-5-6"], force: false }]);
+  // A save waits for a due check too: the screen shows a save's notes in place of the status's.
+  const onSave = fakeClaudeCode({ notes: [note], due: true });
+  const savedNotes = await plugin(ready(s), null, fakeSource(), onSave).handlers.get(applyRpc)({}, { paseo: fakePaseo() });
+  assert.ok(savedNotes.notes.includes(note), "a save that changed the models says it");
+  // A slow check does not hold the status past its wait; its notes show next time.
+  const slow = fakeClaudeCode({ notes: [note], due: true, delay: 200 });
+  const p = plugin(ready(s), null, fakeSource(), slow, 50);
+  const quick = await p.handlers.get(statusRpc)({}, { paseo: fakePaseo() });
+  assert.ok(!quick.lastApply.includes(note), "answered at the end of the wait, without the note");
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.ok((await p.handlers.get(statusRpc)({}, { paseo: fakePaseo() })).lastApply.includes(note), "shown at the next status");
+  // Apply checks again, forced.
+  const forced = fakeClaudeCode({ notes: [note] });
+  const applied = await plugin(ready(s), null, fakeSource(), forced).handlers.get(applyRpc)({ sweep: true }, { paseo: fakePaseo() });
+  assert.ok(applied.notes.includes(note));
+  assert.equal(forced.calls[0].force, true);
+  // A half-typed command is not run by a save or the status, only by Apply or an agent open.
+  const typed = settings({ models: ["claude-opus-5-5"], targets: { opencode: { enabled: false }, claude: { command: "cla" } } });
+  const unknown = fakeClaudeCode({ due: true, checked: false });
+  const p2 = plugin(ready(typed), null, fakeSource(), unknown);
+  await p2.handlers.get(applyRpc)({}, { paseo: fakePaseo() });
+  await p2.handlers.get(statusRpc)({}, { paseo: fakePaseo() });
+  assert.deepEqual(unknown.calls, [], "nothing run");
+  const managed = fakePaseo();
+  await apply(managed, typed);
+  await p2.hooks["agent.open.before"]({ request: { provider: "claude-vertex", env: {} } }, { paseo: managed });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(unknown.calls.map((c) => c.command), ["cla"], "an agent open runs the saved command");
+  // No check without a project, or for a provider ID both harnesses share.
+  for (const skip of [
+    settings({ project: "", models: ["claude-opus-5-5"], targets: { opencode: { enabled: false } } }),
+    settings({ models: ["claude-opus-5-5"], targets: { opencode: { providerId: "claude-vertex" } } }),
+  ]) {
+    const skipped = fakeClaudeCode({ notes: [note], due: true });
+    const out = await plugin(ready(skip), null, fakeSource(), skipped).handlers.get(statusRpc)({}, { paseo: fakePaseo() });
+    assert.deepEqual(skipped.calls, []);
+    assert.ok(!out.lastApply.includes(note));
+  }
+  // An agent opening on another provider checks nothing.
+  const other = fakeClaudeCode({ due: true });
+  const p3 = plugin(ready(s), null, fakeSource(), other);
+  await p3.hooks["agent.open.before"]({ request: { provider: "claude", env: {} } }, { paseo: fakePaseo() });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(other.calls, []);
+  // With the Claude target off there is nothing to check.
+  const off = settings({ models: ["claude-opus-5-5"], targets: { claude: { enabled: false } } });
+  const none = fakeClaudeCode({ notes: [note], due: true });
+  const quiet = await plugin(ready(off), null, fakeSource(), none).handlers.get(statusRpc)({}, { paseo: fakePaseo() });
+  assert.deepEqual(none.calls, []);
+  assert.ok(!quiet.lastApply.includes(note));
 });

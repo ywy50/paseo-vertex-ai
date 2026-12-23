@@ -6,6 +6,8 @@ import { TARGETS } from "./server/targets";
 import { modelsFor, options } from "./server/targets/types";
 import { openCodeConfig, openCodeTarget, paseoModelId } from "./server/targets/opencode";
 import { createVariantSource, type VariantSource, type Variants } from "./server/opencode-variants";
+import { claudeTarget } from "./server/targets/claude";
+import { createClaudeCodeSource, type ClaudeCodeSource } from "./server/claude-code";
 import { PROJECT_ID } from "./shared/draft";
 import { FAMILIES, MODEL_ID, type Publisher } from "./shared/families";
 import { accessToken, listCatalog, listPartnerModels, probeAll } from "./server/gcp";
@@ -29,9 +31,23 @@ function withDeadline<T>(work: Promise<T>, deadline: number, what: string): Prom
   });
 }
 
-/** For tests: how OpenCode's variants are listed (the real lookup runs the opencode CLI). */
+/**
+ * How long the status and a save wait for a due Claude Code check, so the screen already says
+ * when Claude Code needs an update. A check takes about a second; a slower one finishes in the
+ * background and its notes show at the next status. The settings screen shows a save's notes in
+ * place of the status's while it stays open, so a save waits as well.
+ */
+const CHECK_WAIT_MS = 3_000;
+
+/**
+ * For tests: how OpenCode's variants are listed (the real lookup runs the opencode CLI), and how
+ * Claude Code is checked (the real check runs `claude --version` and reads its executable).
+ */
 interface Deps {
   variants?: VariantSource;
+  claudeCode?: ClaudeCodeSource;
+  /** For tests: CHECK_WAIT_MS. */
+  checkWaitMs?: number;
 }
 
 /** How a caller gets OpenCode's effort levels; see variantsFor. */
@@ -39,6 +55,8 @@ type VariantMode = "fresh" | "cached" | "agent";
 
 export default function contribute(server: PluginServerContext, deps: Deps = {}) {
   const source = deps.variants ?? createVariantSource();
+  const claudeCode = deps.claudeCode ?? createClaudeCodeSource();
+  const checkWaitMs = deps.checkWaitMs ?? CHECK_WAIT_MS;
   const settings = server.registerSettings(vertexSettings);
   let lastApply: string[] = [];
   let lastDiscovery: DiscoveryResult | undefined;
@@ -79,6 +97,37 @@ export default function contribute(server: PluginServerContext, deps: Deps = {})
       ? `OpenCode (Vertex): effort levels for the command "${o.command}" are read when an agent starts on it, or when you press Apply.`
       : undefined;
     return { variants: cached.variants, ...(cached.note ?? waiting ? { note: cached.note ?? waiting } : {}) };
+  }
+
+  /**
+   * Why the installed Claude Code needs an update for Claude (Vertex), if it does (see
+   * server/claude-code.ts). Apply ("fresh") checks again and waits; the status and saves wait a
+   * few seconds for a check that is due; agent opens use the last check and start a new one in
+   * the background when it is due. The same rule as for OpenCode decides which command a
+   * background check may run: the default "claude", one that answered before, or the saved
+   * command when an agent is about to run it.
+   */
+  async function claudeCodeNotes(values: VertexSettings, mode: VariantMode | "status"): Promise<string[]> {
+    const o = options(values, claudeTarget);
+    const models = modelsFor(values, claudeTarget);
+    const shared = TARGETS.filter((t) => options(values, t).providerId === o.providerId).length > 1;
+    if (!o.enabled || !hasProject(values) || models.length === 0 || shared) return [];
+    if (mode === "fresh") return (await claudeCode.check(o.command, models, { force: true })).notes;
+    const cached = claudeCode.cached(o.command, models);
+    const mayRun = mode === "agent" || o.command === "claude" || claudeCode.hasChecked(o.command);
+    if (!cached.due || !mayRun) return cached.notes ?? [];
+    const checking = claudeCode.check(o.command, models);
+    checking.catch((e) => console.warn(`vertex-ai: checking Claude Code failed: ${e instanceof Error ? e.message : String(e)}`));
+    if (mode === "agent") return cached.notes ?? [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waited = await Promise.race([
+      checking.catch(() => null),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), checkWaitMs);
+      }),
+    ]);
+    clearTimeout(timer);
+    return waited?.notes ?? cached.notes ?? [];
   }
 
   async function saved(): Promise<VertexSettings> {
@@ -160,12 +209,16 @@ export default function contribute(server: PluginServerContext, deps: Deps = {})
     return { values: done.values, known: done.known, note: done.note };
   }
 
-  /** The notes for the Status card: an apply's own, and why effort levels are missing, if they are. */
-  const withNote = (notes: string[], note?: string) => (note ? [...notes, note] : notes);
+  /**
+   * The notes for the Status card: an apply's own, why effort levels are missing, if they are,
+   * and why Claude Code needs an update, if it does.
+   */
+  const withNote = (notes: string[], note?: string, more: string[] = []) => [...notes, ...(note ? [note] : []), ...more];
 
   server.handle(applyRpc, async ({ renamed, sweep }, { paseo }) => {
     const { values, known, result, note } = await chainApply(paseo, { heal: false, sweep: sweep ? "all" : (renamed ?? []), mode: sweep ? "fresh" : "cached" });
-    return { ok: result?.ok ?? true, notes: withNote(result?.notes ?? [], note), targets: await targetStates(paseo, values, known) };
+    const cc = await claudeCodeNotes(values, sweep ? "fresh" : "cached");
+    return { ok: result?.ok ?? true, notes: withNote(result?.notes ?? [], note, cc), targets: await targetStates(paseo, values, known) };
   });
 
   // Launch-time variables each target needs (Target.launchEnv): OpenCode's inline config, which
@@ -199,6 +252,10 @@ export default function contribute(server: PluginServerContext, deps: Deps = {})
         console.warn(`vertex-ai: rewriting the providers failed: ${e instanceof Error ? e.message : String(e)}`),
       );
     }
+    // An agent about to run Claude Code checks it in the background, so the Status card is current.
+    if (hasProject(s) && options(s, claudeTarget).providerId === request.provider) {
+      void claudeCodeNotes(s, "agent").catch(() => undefined);
+    }
     const target = TARGETS.find((t) => t.launchEnv && options(s, t).enabled && options(s, t).providerId === request.provider);
     if (!target?.launchEnv || !hasProject(s)) return undefined;
     // An ID two harnesses share belongs to neither; apply leaves it alone, and so does the hook.
@@ -211,7 +268,8 @@ export default function contribute(server: PluginServerContext, deps: Deps = {})
   // only with a project saved, for the same reason as in the launch hook.
   server.handle(statusRpc, async (_input, { paseo }) => {
     const { values, known, note } = await heal(paseo, "cached");
-    return { targets: await targetStates(paseo, values, known), lastApply: withNote(lastApply, note), discovery: lastDiscovery };
+    const cc = await claudeCodeNotes(values, "status");
+    return { targets: await targetStates(paseo, values, known), lastApply: withNote(lastApply, note, cc), discovery: lastDiscovery };
   });
 
   return () => {};
